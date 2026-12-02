@@ -1,6 +1,7 @@
 use crate::anthropic_oauth;
 use crate::bedrock::{is_bedrock_base_url, BedrockClient, BedrockOutcome};
 use crate::config::{AuthMode, Config, ModelTier, ProviderConfig, RetryConfig};
+use crate::openai_oauth;
 use crate::retry::{self, Retryable};
 use anyhow::{Context, Result};
 use colored::Color;
@@ -61,8 +62,7 @@ fn resolve_provider_auth(config: &Config, provider_name: &str) -> Option<AuthDat
     let provider_cfg = config.providers.get(provider_name)?;
 
     if provider_cfg.auth_mode == AuthMode::Subscription {
-        // Only Anthropic has a subscription-OAuth path; other providers
-        // ignore this mode rather than misusing Anthropic's token format.
+        // The OpenAI subscription uses a separate client with a fixed endpoint.
         if provider_name != "anthropic" {
             return None;
         }
@@ -184,10 +184,15 @@ pub enum SkipReason {
     /// `enabled = false` in the provider's config section.
     Disabled,
     /// No API key is available.
-    NoCredentials { env_var: Option<String> },
+    NoCredentials {
+        env_var: Option<String>,
+    },
     /// `auth_mode = "subscription"` but no usable login token was found
-    /// (and no API key to fall back on).
-    NoSubscriptionToken,
+    /// along with instructions for the provider's login flow.
+    NoSubscriptionToken {
+        login_hint: &'static str,
+    },
+    SubscriptionUnsupported,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -204,10 +209,16 @@ impl std::fmt::Display for SkipReason {
             SkipReason::NoCredentials { env_var: None } => {
                 write!(f, "no API key configured (set api_key_env in the config)")
             }
-            SkipReason::NoSubscriptionToken => write!(
+            SkipReason::NoSubscriptionToken { login_hint } => write!(
                 f,
-                "auth_mode is \"subscription\" but no valid login token was found"
+                "no valid subscription login token was found ({login_hint})"
             ),
+            SkipReason::SubscriptionUnsupported => {
+                write!(
+                    f,
+                    "subscription auth is available for the anthropic and openai providers"
+                )
+            }
         }
     }
 }
@@ -445,7 +456,16 @@ impl ModelRouter {
     /// adapter we route to.
     fn auth(&self, route: &RouteDecision) -> Option<AuthData> {
         let provider = route.provider_name.as_deref()?;
-        Some(resolve_provider_auth(&self.config, provider).unwrap_or_else(|| default_auth(route)))
+        let auth = resolve_provider_auth(&self.config, provider);
+        if self
+            .config
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.auth_mode == AuthMode::Subscription)
+        {
+            return Some(auth.unwrap_or(AuthData::None));
+        }
+        Some(auth.unwrap_or_else(|| default_auth(route)))
     }
 }
 
@@ -517,10 +537,13 @@ impl Provider {
 /// can legitimately run for minutes. The read timeout is per read (idle),
 /// and generous because a non-streaming call to a slow reasoning model
 /// sends nothing until it's done.
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PROVIDER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
 fn provider_web_config() -> WebConfig {
     WebConfig {
-        connect_timeout: Some(Duration::from_secs(15)),
-        read_timeout: Some(Duration::from_secs(600)),
+        connect_timeout: Some(PROVIDER_CONNECT_TIMEOUT),
+        read_timeout: Some(PROVIDER_READ_TIMEOUT),
         ..WebConfig::default()
     }
 }
@@ -580,6 +603,7 @@ fn ensure_trailing_slash(mut url: String) -> String {
 
 pub struct ProviderManager {
     client: Client,
+    openai_subscription: Option<Client>,
     config: Arc<Config>,
     /// The routing table the genai resolvers use, kept here so a request can
     /// name its provider (see [`ModelRouter::model_for`]).
@@ -655,6 +679,23 @@ impl ProviderManager {
             .build()
             .context("failed to initialise the HTTP client")?;
 
+        // Keep subscription traffic on a separate HTTP client. Redirects
+        // are disabled so subscription headers stay on the ChatGPT endpoint.
+        let openai_subscription = config
+            .providers
+            .get("openai")
+            .filter(|p| p.enabled && p.auth_mode == AuthMode::Subscription)
+            .map(|_| -> Result<Client> {
+                let http = reqwest::Client::builder()
+                    .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+                    .read_timeout(PROVIDER_READ_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                Ok(Client::builder().with_reqwest(http).build()?)
+            })
+            .transpose()
+            .context("failed to initialise the ChatGPT subscription client")?;
+
         // Build provider map
         let mut providers = HashMap::new();
         for (name, provider_config) in &config.providers {
@@ -668,7 +709,7 @@ impl ProviderManager {
         let mut bedrock_by_model: HashMap<String, Arc<BedrockClient>> = HashMap::new();
         let mut bedrock_by_provider: HashMap<String, Arc<BedrockClient>> = HashMap::new();
         for (name, p) in &config.providers {
-            if !p.enabled {
+            if !p.enabled || p.auth_mode == AuthMode::Subscription {
                 continue;
             }
             let Some(base_url) = p.base_url.as_deref() else {
@@ -701,6 +742,7 @@ impl ProviderManager {
 
         Ok(ProviderManager {
             client,
+            openai_subscription,
             config,
             router,
             providers,
@@ -715,6 +757,14 @@ impl ProviderManager {
     /// by-model lookup covers a provider that names a model some Bedrock
     /// provider lists.
     pub fn bedrock_for(&self, provider: &Provider) -> Option<Arc<BedrockClient>> {
+        if self
+            .config
+            .providers
+            .get(&provider.name)
+            .is_some_and(|p| p.auth_mode == AuthMode::Subscription)
+        {
+            return None;
+        }
         self.bedrock_by_provider
             .get(&provider.name)
             .or_else(|| self.bedrock_by_model.get(&provider.model))
@@ -821,28 +871,35 @@ impl ProviderManager {
                 skipped.push((requested_as, SkipReason::Disabled));
                 continue;
             }
-            // Only providers that can actually authenticate: ollama needs
-            // nothing, subscription-mode needs a live Claude Code OAuth
-            // token, everything else needs an API key.
-            let available = name == "ollama"
-                || (cfg.auth_mode == AuthMode::Subscription && anthropic_oauth::is_available())
-                || self.config.get_api_key(&name).is_some()
-                // Only when no api_key_env is configured: a section pointing
-                // at, say, AWS_BEARER_TOKEN_BEDROCK must not be "rescued" by
-                // ANTHROPIC_API_KEY and sent to the Bedrock URL with it.
-                || (cfg.api_key_env.is_none()
-                    && standard_key_env(&name).is_some_and(env_is_set));
-            if !available {
-                let reason = if cfg.auth_mode == AuthMode::Subscription {
-                    SkipReason::NoSubscriptionToken
-                } else {
-                    SkipReason::NoCredentials {
-                        env_var: cfg
-                            .api_key_env
-                            .clone()
-                            .or_else(|| standard_key_env(&name).map(String::from)),
+            let reason = if cfg.auth_mode == AuthMode::Subscription {
+                match name.as_str() {
+                    "anthropic" => (!anthropic_oauth::is_available()).then_some(
+                        SkipReason::NoSubscriptionToken {
+                            login_hint: "run Claude Code to sign in with a Claude subscription",
+                        },
+                    ),
+                    "openai" => {
+                        (!openai_oauth::is_available()).then_some(SkipReason::NoSubscriptionToken {
+                            login_hint: openai_oauth::LOGIN_HINT,
+                        })
                     }
-                };
+                    _ => Some(SkipReason::SubscriptionUnsupported),
+                }
+            } else {
+                // A provider with a configured API-key env var must not fall
+                // back to a standard key intended for a different endpoint.
+                let available = name == "ollama"
+                    || self.config.get_api_key(&name).is_some()
+                    || (cfg.api_key_env.is_none()
+                        && standard_key_env(&name).is_some_and(env_is_set));
+                (!available).then(|| SkipReason::NoCredentials {
+                    env_var: cfg
+                        .api_key_env
+                        .clone()
+                        .or_else(|| standard_key_env(&name).map(String::from)),
+                })
+            };
+            if let Some(reason) = reason {
                 skipped.push((requested_as, reason));
                 continue;
             }
@@ -917,12 +974,11 @@ impl ProviderManager {
         if !has_tools || options.is_some_and(|o| o.reasoning_effort.is_some()) {
             return None;
         }
-        let base_url = self
-            .config
-            .providers
-            .get(&provider.name)?
-            .base_url
-            .as_deref();
+        let config = self.config.providers.get(&provider.name)?;
+        if config.auth_mode == AuthMode::Subscription {
+            return None;
+        }
+        let base_url = config.base_url.as_deref();
         // Only Mantle's OpenAI-compatible side: its Anthropic endpoint takes
         // Claude's own thinking settings, and genai 0.7 turns this "none"
         // into `thinking: disabled`, which Opus 5.5 rejects.
@@ -948,6 +1004,34 @@ impl ProviderManager {
         options: Option<&ChatOptions>,
         tools: Option<Vec<Tool>>,
     ) -> Result<ChatResponse> {
+        if provider.name == "openai" && self.openai_subscription.is_some() {
+            // The subscription endpoint only returns SSE. Accumulate its
+            // terminal event for callers that need a non-streaming response.
+            let options = options
+                .cloned()
+                .unwrap_or_default()
+                .with_capture_content(true)
+                .with_capture_usage(true);
+            let mut stream = self
+                .exec_chat_stream(provider, messages, Some(&options), tools)
+                .await?;
+            while let Some(event) = stream.next().await {
+                if let ChatStreamEvent::End(end) = event? {
+                    let model = ModelIden::new(AdapterKind::OpenAIResp, provider.model.as_str());
+                    return Ok(ChatResponse {
+                        content: end.captured_content.unwrap_or_default(),
+                        reasoning_content: end.captured_reasoning_content,
+                        model_iden: model.clone(),
+                        provider_model_iden: model,
+                        stop_reason: end.captured_stop_reason,
+                        usage: end.captured_usage.unwrap_or_default(),
+                        captured_raw_body: None,
+                        response_id: end.captured_response_id,
+                    });
+                }
+            }
+            anyhow::bail!("ChatGPT subscription stream ended before completion");
+        }
         let model = provider.model.as_str();
         let model_id = self.router.model_for(&provider.name, model);
         let tool_options = self.tool_request_options(provider, options, tools.is_some());
@@ -995,6 +1079,20 @@ impl ProviderManager {
         options: Option<&ChatOptions>,
         tools: Option<Vec<Tool>>,
     ) -> Result<ChatEventStream> {
+        let subscription = self
+            .openai_subscription
+            .as_ref()
+            .filter(|_| provider.name == "openai");
+        let credentials = subscription
+            .map(|_| {
+                openai_oauth::Credentials::load().with_context(|| {
+                    format!(
+                        "no valid subscription login token was found ({})",
+                        openai_oauth::LOGIN_HINT
+                    )
+                })
+            })
+            .transpose()?;
         let model = provider.model.as_str();
         let model_id = self.router.model_for(&provider.name, model);
         let tool_options = self.tool_request_options(provider, options, tools.is_some());
@@ -1007,17 +1105,31 @@ impl ProviderManager {
             if let Some(t) = &tools {
                 request = request.with_tools(t.clone());
             }
-            let err = match self
-                .client
-                .exec_chat_stream(&model_id, request, options)
-                .await
-            {
-                Ok(response) => match open_stream(response.stream).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => anyhow::Error::from(e),
-                },
-                Err(e) => anyhow::Error::from(e),
+            let response = if let (Some(client), Some(credentials)) = (subscription, &credentials) {
+                let options = openai_oauth::prepare_request(&mut request, options)?;
+                client
+                    .exec_chat_stream(credentials.target(model), request, Some(&options))
+                    .await
+            } else {
+                self.client
+                    .exec_chat_stream(&model_id, request, options)
+                    .await
             };
+            let err = match response {
+                Ok(response) => match open_stream(response.stream).await {
+                    Ok(stream) => {
+                        return Ok(match credentials {
+                            Some(credentials) => {
+                                Box::pin(stream.map(move |event| credentials.check_event(event)))
+                            }
+                            None => stream,
+                        });
+                    }
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            let err = anyhow::Error::from(err);
             if let Some(delay) = should_retry(&err, cfg, attempt) {
                 crate::diag::warn(format!(
                     "[retry] {} attempt {}/{} after {:?}",
@@ -1026,6 +1138,12 @@ impl ProviderManager {
                 tokio::time::sleep(delay).await;
                 continue;
             }
+            let err = match (&credentials, err.downcast_ref::<genai::Error>()) {
+                (Some(credentials), Some(error)) => {
+                    anyhow::Error::from(credentials.redact_error(error))
+                }
+                _ => err,
+            };
             return Err(err).with_context(|| format!("Model: {}", model));
         }
     }

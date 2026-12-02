@@ -61,7 +61,7 @@ This installs `ai` into `~/.cargo/bin` (make sure it's on your `PATH`).
 
 ## API keys
 
-Set the env vars for whichever providers you want to use. Providers without keys are silently skipped.
+Set the env vars for whichever providers you want to use. Providers without usable credentials are skipped.
 
 | Provider    | Env var                                  |
 |-------------|------------------------------------------|
@@ -128,6 +128,23 @@ ai config
 ```
 
 The config UI has sections for **CLI mode**, **TUI mode**, **Footer display**, and **Search**. Each mode has its own default provider(s) and model tier.
+
+### ChatGPT subscription
+
+Sign in to Codex CLI with ChatGPT, then set your OpenAI provider to subscription mode.
+Choose a model your ChatGPT login can access. The default API fast model may be unavailable to that login.
+
+```toml
+[providers.openai]
+auth_mode = "subscription"
+default_model = "gpt-6.2-sol"
+fast_model = "gpt-6.2-sol"
+smart_model = "gpt-6.2-sol"
+```
+
+The provider reads the saved login in `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) and sends requests to ChatGPT.
+If the login is missing or expired, run Codex CLI to sign in or refresh it.
+Subscription mode uses the ChatGPT endpoint regardless of `base_url` and never uses an API key.
 
 ### Search providers
 
@@ -481,7 +498,8 @@ src/
 ├── models.rs              OpenRouter model listing
 ├── doctor.rs              `ai doctor`: config, credential and connectivity diagnostics
 ├── telemetry.rs           Optional OpenTelemetry → Langfuse export
-└── anthropic_oauth.rs     Subscription auth mode (Anthropic)
+├── anthropic_oauth.rs     Subscription auth mode (Anthropic)
+└── openai_oauth.rs        Subscription auth mode (OpenAI)
 ```
 
 **Data flow:** CLI → Config → `ProviderManager` → `select_providers`, then by mode:

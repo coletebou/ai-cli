@@ -23,6 +23,7 @@
 use crate::anthropic_oauth;
 use crate::bedrock::is_bedrock_base_url;
 use crate::config::{AuthMode, Config, ModelTier, ProviderConfig, SearchConfig};
+use crate::openai_oauth;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use futures::future::join_all;
@@ -129,6 +130,7 @@ trait Environment {
     fn var(&self, name: &str) -> Option<String>;
     /// Whether Claude Code's subscription OAuth token exists and is unexpired.
     fn subscription_token_available(&self) -> bool;
+    fn chatgpt_token_available(&self) -> bool;
 }
 
 struct ProcessEnv;
@@ -140,6 +142,10 @@ impl Environment for ProcessEnv {
 
     fn subscription_token_available(&self) -> bool {
         anthropic_oauth::is_available()
+    }
+
+    fn chatgpt_token_available(&self) -> bool {
+        openai_oauth::is_available()
     }
 }
 
@@ -506,6 +512,9 @@ enum ProviderKind {
 }
 
 fn provider_kind(name: &str, cfg: &ProviderConfig) -> ProviderKind {
+    if name == "openai" && cfg.auth_mode == AuthMode::Subscription {
+        return ProviderKind::OpenAiCompatible;
+    }
     if cfg.base_url.as_deref().is_some_and(is_bedrock_base_url) {
         return ProviderKind::BedrockConverse;
     }
@@ -537,6 +546,9 @@ fn default_endpoint(name: &str) -> Option<&'static str> {
 
 /// The endpoint that requests go to, and whether it came from `base_url`.
 fn endpoint_for(name: &str, cfg: &ProviderConfig) -> Option<(String, bool)> {
+    if name == "openai" && cfg.auth_mode == AuthMode::Subscription {
+        return Some((openai_oauth::ENDPOINT.to_string(), false));
+    }
     match cfg
         .base_url
         .as_deref()
@@ -588,6 +600,10 @@ enum AuthSource {
     Subscription {
         available: bool,
     },
+    /// ChatGPT subscription using a local Codex CLI login.
+    ChatGptSubscription {
+        available: bool,
+    },
     /// `auth_mode = "subscription"` on a provider that can't use it.
     SubscriptionUnsupported,
     /// `api_key` written directly in the config file.
@@ -618,6 +634,7 @@ impl AuthSource {
             self,
             AuthSource::NotRequired
                 | AuthSource::Subscription { available: true }
+                | AuthSource::ChatGptSubscription { available: true }
                 | AuthSource::ConfigKey { .. }
                 | AuthSource::EnvVar { .. }
         )
@@ -633,8 +650,14 @@ impl AuthSource {
                 "Claude subscription, but no valid Claude Code OAuth token (run `claude` and log in with a Pro/Max account)"
                     .to_string()
             }
+            AuthSource::ChatGptSubscription { available: true } => {
+                "ChatGPT subscription (local login token found)".to_string()
+            }
+            AuthSource::ChatGptSubscription { available: false } => {
+                format!("ChatGPT subscription, but no valid login token ({})", openai_oauth::LOGIN_HINT)
+            }
             AuthSource::SubscriptionUnsupported => {
-                "auth_mode = \"subscription\" only works for the anthropic provider".to_string()
+                "subscription auth is available for the anthropic and openai providers".to_string()
             }
             AuthSource::ConfigKey { len } => {
                 format!("config api_key (set, {len} chars); prefer api_key_env")
@@ -668,15 +691,20 @@ fn resolve_auth(
     cfg: &ProviderConfig,
     env: &dyn Environment,
 ) -> (AuthSource, Option<Secret>) {
+    if cfg.auth_mode == AuthMode::Subscription {
+        let source = match name {
+            "anthropic" => AuthSource::Subscription {
+                available: env.subscription_token_available(),
+            },
+            "openai" => AuthSource::ChatGptSubscription {
+                available: env.chatgpt_token_available(),
+            },
+            _ => AuthSource::SubscriptionUnsupported,
+        };
+        return (source, None);
+    }
     if name == "ollama" {
         return (AuthSource::NotRequired, None);
-    }
-    if cfg.auth_mode == AuthMode::Subscription {
-        if name != "anthropic" {
-            return (AuthSource::SubscriptionUnsupported, None);
-        }
-        let available = env.subscription_token_available();
-        return (AuthSource::Subscription { available }, None);
     }
 
     let kind = provider_kind(name, cfg);
@@ -909,6 +937,15 @@ fn probe_request(kind: ProviderKind, endpoint: &str, auth: &AuthSource) -> Optio
             ProbeAuth::XApiKey,
             ProbeMode::ExpectSuccess,
         ),
+        ProviderKind::OpenAiCompatible
+            if matches!(auth, AuthSource::ChatGptSubscription { .. }) =>
+        {
+            (
+                url_join(endpoint, "responses"),
+                ProbeAuth::None,
+                ProbeMode::Reachability,
+            )
+        }
         ProviderKind::OpenAiCompatible => (
             url_join(endpoint, "models"),
             ProbeAuth::Bearer,
@@ -2054,6 +2091,7 @@ mod tests {
     struct FakeEnv {
         vars: HashMap<String, String>,
         subscription: bool,
+        chatgpt: bool,
     }
 
     impl FakeEnv {
@@ -2064,6 +2102,7 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
                 subscription: false,
+                chatgpt: false,
             }
         }
     }
@@ -2075,6 +2114,10 @@ mod tests {
 
         fn subscription_token_available(&self) -> bool {
             self.subscription
+        }
+
+        fn chatgpt_token_available(&self) -> bool {
+            self.chatgpt
         }
     }
 
@@ -2443,6 +2486,20 @@ mod tests {
         );
 
         let (auth, _) = resolve_auth("openai", &sub, &env);
+        assert_eq!(auth, AuthSource::ChatGptSubscription { available: false });
+        assert!(auth.describe().contains(openai_oauth::LOGIN_HINT));
+        env.chatgpt = true;
+        sub.api_key = Some("fixture-api-key".into());
+        sub.base_url = Some("https://example.invalid/v1/".into());
+        let (auth, secret) = resolve_auth("openai", &sub, &env);
+        assert_eq!(auth, AuthSource::ChatGptSubscription { available: true });
+        assert!(secret.is_none());
+        let (endpoint, _) = endpoint_for("openai", &sub).unwrap();
+        let probe = probe_request(provider_kind("openai", &sub), &endpoint, &auth).unwrap();
+        assert_eq!(probe.url, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(probe.auth, ProbeAuth::None);
+
+        let (auth, _) = resolve_auth("xai", &sub, &env);
         assert_eq!(auth, AuthSource::SubscriptionUnsupported);
     }
 

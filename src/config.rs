@@ -215,15 +215,8 @@ pub enum AuthMode {
     /// Standard metered API billing via `api_key` / `api_key_env`.
     #[default]
     ApiKey,
-    /// Anthropic only. Rides a Claude Pro/Max subscription's included usage
-    /// by replaying the OAuth token Claude Code stores after `claude login`,
-    /// instead of billing against a separate API key. This is unofficial and
-    /// reverse-engineered (not a documented Anthropic API): it swaps in a
-    /// `Bearer` token and an `anthropic-beta: oauth-2025-04-20` header in
-    /// place of `x-api-key`. It can stop working without notice, and using a
-    /// subscription-scoped credential outside Anthropic's own clients is
-    /// outside the letter of Anthropic's usage terms — there's real risk of
-    /// the token or account getting flagged. See `anthropic_oauth.rs`.
+    /// Use the Anthropic or OpenAI provider's local subscription login.
+    /// See the respective OAuth modules for the credential sources.
     Subscription,
 }
 
@@ -378,8 +371,8 @@ pub struct ProviderConfig {
     #[serde(default = "default_color")]
     pub color: String,
     pub base_url: Option<String>,
-    /// How this provider authenticates. Defaults to `api_key`; `subscription`
-    /// only has an effect for the `anthropic` provider.
+    /// How this provider authenticates. Defaults to `api_key`.
+    /// The `anthropic` and `openai` providers also support `subscription`.
     #[serde(default)]
     pub auth_mode: AuthMode,
 }
@@ -1026,7 +1019,7 @@ max_delay_ms = 5000
 #   aliases      – short names for -p flag (first alias used as display name)
 #   color        – header color: red, green, blue, cyan, magenta, yellow, white
 #   base_url     – override the default API endpoint (for proxies, Bedrock, etc.)
-#   auth_mode    – "api_key" (default) or "subscription" (Anthropic only, see below)
+#   auth_mode    – "api_key" (default) or "subscription" (Anthropic and OpenAI, see below)
 
 [providers.anthropic]
 enabled = true
@@ -1054,6 +1047,10 @@ fast_model = "gpt-5-nano"
 smart_model = "gpt-5.5"
 aliases = ["chatgpt", "gpt"]
 color = "green"
+# Use your existing ChatGPT login and a model available to it.
+# ai reads the login from ~/.codex/auth.json and leaves it untouched.
+# auth_mode = "subscription"
+# Replace the fast_model and smart_model lines with a model your login can use, e.g. "gpt-6.2-sol".
 
 [providers.xai]
 enabled = true

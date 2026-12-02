@@ -13,6 +13,7 @@ mod display;
 mod doctor;
 mod markdown;
 mod models;
+mod openai_oauth;
 mod pricing;
 mod providers;
 mod query;
@@ -476,10 +477,12 @@ fn no_providers_message(manager: &ProviderManager, skipped: &[(String, SkipReaso
             manager.known_provider_names().join(", ")
         ));
     }
-    msg.push_str(
-        "\nSet an API key for at least one provider (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, \
-         XAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY), or run `ai --init` / `ai config`.",
-    );
+    if skipped
+        .iter()
+        .any(|(_, reason)| matches!(reason, SkipReason::NoCredentials { .. }))
+    {
+        msg.push_str("\nSet an API key for at least one provider, or run ai --init or ai config.");
+    }
     msg
 }
 

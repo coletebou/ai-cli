@@ -53,7 +53,7 @@ this file is what an agent needs on top of them. `CLAUDE.md` only imports this f
 | `models.rs` | `ai models` (OpenRouter listing) |
 | `doctor.rs` | `ai doctor` diagnostics |
 | `telemetry.rs` | optional Langfuse export, including whether prompt content leaks into traces |
-| `anthropic_oauth.rs` | `auth_mode = "subscription"` token loading (Anthropic only) |
+| `anthropic_oauth.rs`, `openai_oauth.rs` | `auth_mode = "subscription"` token loading and provider-specific request setup |
 
 ## Checks: run what your diff can break, and let CI run the rest
 

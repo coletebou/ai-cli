@@ -118,6 +118,15 @@ const BUILTIN_PRICES: &[(&str, f64, f64)] = &[
 /// Bedrock cross-region inference-profile prefixes (`us.anthropic.claude-…`).
 const BEDROCK_GEOS: &[&str] = &["global", "us", "us-gov", "eu", "apac", "au", "jp", "ca"];
 
+/// Bedrock vendor prefixes (`openai.gpt-…`) of the vendors in `BUILTIN_PRICES`.
+const BEDROCK_VENDORS: &[&str] = &["anthropic.", "openai.", "xai."];
+
+fn strip_bedrock_vendor(id: &str) -> Option<&str> {
+    BEDROCK_VENDORS
+        .iter()
+        .find_map(|vendor| id.strip_prefix(vendor))
+}
+
 fn all_digits(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -172,11 +181,11 @@ pub fn normalize_model_id(model: &str) -> String {
         id = rest;
     }
     if let Some((geo, rest)) = id.split_once('.') {
-        if BEDROCK_GEOS.contains(&geo) && rest.starts_with("anthropic.") {
+        if BEDROCK_GEOS.contains(&geo) && strip_bedrock_vendor(rest).is_some() {
             id = rest;
         }
     }
-    if let Some(rest) = id.strip_prefix("anthropic.") {
+    if let Some(rest) = strip_bedrock_vendor(id) {
         id = rest;
     }
     if let Some((base, _)) = id.split_once('@') {
@@ -372,6 +381,26 @@ mod tests {
         );
         assert_eq!(builtin("models/gemini-2.5-flash"), Some(price(0.30, 2.50)));
         assert_eq!(builtin("openai::gpt-5-nano"), Some(price(0.05, 0.40)));
+    }
+
+    #[test]
+    fn bedrock_ids_of_every_priced_vendor_match() {
+        // The Bedrock catalog offers these next to the Claude ones.
+        assert_eq!(builtin("openai.gpt-6.1-sol"), builtin("gpt-6.1-sol"));
+        assert_eq!(builtin("global.openai.gpt-6.1-sol"), builtin("gpt-6.1-sol"));
+        assert_eq!(builtin("us.xai.grok-4.7"), builtin("grok-4.7"));
+        assert_eq!(builtin("openai::openai.gpt-5.4"), builtin("gpt-5.4"));
+
+        // An override keyed by the bare id covers the Bedrock spelling too.
+        let overrides = HashMap::from([("gpt-6.1-sol".to_string(), price(7.0, 9.0))]);
+        assert_eq!(
+            lookup("us.openai.gpt-6.1-sol", &overrides),
+            Some(price(7.0, 9.0))
+        );
+
+        // Only a known vendor prefix is dropped.
+        assert_eq!(normalize_model_id("us.acme.gpt-5.4"), "us.acme.gpt-5.4");
+        assert_eq!(normalize_model_id("us.gpt-5.4"), "us.gpt-5.4");
     }
 
     #[test]

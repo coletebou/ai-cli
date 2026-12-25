@@ -1132,19 +1132,21 @@ base_url = "http://localhost:11434"
         None
     }
 
+    /// The canonical name of the provider `alias` refers to, ignoring case.
+    /// A provider's own name beats another provider's alias. If several share
+    /// an alias, enabled ones come first, then the first by name, so the
+    /// answer doesn't depend on `HashMap` order, which changes every run.
     pub fn resolve_provider_alias(&self, alias: &str) -> Option<String> {
-        let alias_lower = alias.to_lowercase();
-        for (name, config) in &self.providers {
-            if name.to_lowercase() == alias_lower {
-                return Some(name.clone());
-            }
-            for a in &config.aliases {
-                if a.to_lowercase() == alias_lower {
-                    return Some(name.clone());
-                }
-            }
+        if self.providers.contains_key(alias) {
+            return Some(alias.to_string());
         }
-        None
+        let alias_lower = alias.to_lowercase();
+        let matches = |s: &str| s.to_lowercase() == alias_lower;
+        self.providers
+            .iter()
+            .filter(|(name, cfg)| matches(name) || cfg.aliases.iter().any(|a| matches(a)))
+            .min_by_key(|&(name, cfg)| (!matches(name), !cfg.enabled, name.as_str()))
+            .map(|(name, _)| name.clone())
     }
 }
 
@@ -1196,6 +1198,37 @@ mod tests {
             config.resolve_provider_alias("gemini"),
             Some("google".to_string())
         );
+    }
+
+    #[test]
+    fn ambiguous_alias_resolves_the_same_way_every_time() {
+        // Each parse builds a new HashMap with its own iteration order, so
+        // repeat to catch an answer that depends on it.
+        for _ in 0..64 {
+            // "claude" is one provider's name and the other's built-in alias.
+            let config = Config::from_toml_str(
+                "[providers.anthropic]\n\n[providers.claude]\nfast_model = \"m\"\n",
+            )
+            .unwrap();
+            for alias in ["claude", "Claude"] {
+                assert_eq!(
+                    config.resolve_provider_alias(alias),
+                    Some("claude".to_string())
+                );
+            }
+
+            // A shared alias goes to the enabled provider, then by name.
+            let config = Config::from_toml_str(
+                "[providers.anthropic]\nenabled = false\n\n\
+                 [providers.bedrock]\naliases = [\"claude\"]\n\n\
+                 [providers.proxy]\naliases = [\"claude\"]\n",
+            )
+            .unwrap();
+            assert_eq!(
+                config.resolve_provider_alias("claude"),
+                Some("bedrock".to_string())
+            );
+        }
     }
 
     #[test]

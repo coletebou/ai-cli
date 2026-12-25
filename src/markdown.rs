@@ -75,8 +75,9 @@ enum Container {
     },
 }
 
-/// The link being rendered. Its URL is appended after the text on
-/// `End(Link)`, unless the text already is the URL (autolinks).
+/// A link or image being rendered. Its URL is appended after the text (an
+/// image's alt text) on `End(Link)` or `End(Image)`, unless the text already
+/// is the URL (autolinks).
 struct LinkState {
     url: String,
     text: String,
@@ -117,7 +118,9 @@ struct Renderer {
     // Block state
     heading: Option<HeadingLevel>,
     in_code_block: bool,
-    link: Option<LinkState>,
+    /// Open links and images, outermost first: an image can sit inside a link
+    /// (`[![alt](image)](page)`).
+    links: Vec<LinkState>,
     containers: Vec<Container>,
     list_stack: Vec<ListKind>,
     table: Option<TableState>,
@@ -136,7 +139,7 @@ impl Renderer {
             strikethrough: false,
             heading: None,
             in_code_block: false,
-            link: None,
+            links: Vec::new(),
             containers: Vec::new(),
             list_stack: Vec::new(),
             table: None,
@@ -231,7 +234,7 @@ impl Renderer {
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::ITALIC)
-        } else if self.link.is_some() {
+        } else if !self.links.is_empty() {
             Style::default()
                 .fg(Color::Blue)
                 .add_modifier(Modifier::UNDERLINED)
@@ -249,6 +252,14 @@ impl Renderer {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
         style
+    }
+
+    /// Record text shown inside the open links, for `End(Link)` to compare
+    /// with their URLs.
+    fn push_link_text(&mut self, text: &str) {
+        for link in &mut self.links {
+            link.text.push_str(text);
+        }
     }
 
     /// Append inline content to the current table cell, or to the current
@@ -370,8 +381,8 @@ impl Renderer {
             Event::Start(Tag::Strong) => self.bold = true,
             Event::Start(Tag::Emphasis) => self.italic = true,
             Event::Start(Tag::Strikethrough) => self.strikethrough = true,
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                self.link = Some(LinkState {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                self.links.push(LinkState {
                     url: dest_url.to_string(),
                     text: String::new(),
                 });
@@ -455,8 +466,8 @@ impl Renderer {
             Event::End(TagEnd::Strong) => self.bold = false,
             Event::End(TagEnd::Emphasis) => self.italic = false,
             Event::End(TagEnd::Strikethrough) => self.strikethrough = false,
-            Event::End(TagEnd::Link) => {
-                if let Some(link) = self.link.take() {
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some(link) = self.links.pop() {
                     // Autolinks (<https://…>, <a@b.c>) already show the URL.
                     if !link.url.is_empty() && link.text != link.url {
                         let suffix = if link.text.is_empty() {
@@ -465,6 +476,8 @@ impl Renderer {
                             format!(" ({})", link.url)
                         };
                         self.push_inline(&suffix, dim());
+                        // An image's URL is part of the enclosing link's text.
+                        self.push_link_text(&suffix);
                     }
                 }
             }
@@ -529,16 +542,12 @@ impl Renderer {
 
             // --- Content events ---
             Event::Code(code) => {
-                if let Some(link) = &mut self.link {
-                    link.text.push_str(&code);
-                }
+                self.push_link_text(&code);
                 self.push_inline(&code, Style::default().fg(Color::Yellow));
             }
 
             Event::Text(text) => {
-                if let Some(link) = &mut self.link {
-                    link.text.push_str(&text);
-                }
+                self.push_link_text(&text);
                 if self.in_code_block {
                     self.push_block_text(&text, Style::default().fg(Color::Green));
                 } else {
@@ -551,6 +560,9 @@ impl Renderer {
             // prose like `Vec<String>` than markup meant to be interpreted.
             Event::InlineHtml(html) => {
                 let style = self.current_style();
+                // A tag can span source lines. ratatui drops a '\n' inside a
+                // span, so show it as a space, like a soft break.
+                let html = html.lines().collect::<Vec<_>>().join(" ");
                 self.push_inline(&html, style);
             }
             Event::Html(html) => {
@@ -842,6 +854,13 @@ mod tests {
     }
 
     #[test]
+    fn inline_html_spanning_lines_keeps_words_apart() {
+        // CommonMark reads "<b\nand c>" as one tag, line break included.
+        assert_eq!(render("if a <b\nand c> d\n"), ["if a <b and c> d", ""]);
+        assert_eq!(render("if a <b\r\nand c> d\r\n"), ["if a <b and c> d", ""]);
+    }
+
+    #[test]
     fn block_html_is_rendered_as_lines() {
         assert_eq!(
             render("<details>\n<summary>More</summary>\n</details>\n\nafter\n"),
@@ -880,6 +899,36 @@ mod tests {
             render("Visit <https://example.com> or <me@example.com>.\n"),
             ["Visit https://example.com or me@example.com.", ""]
         );
+    }
+
+    #[test]
+    fn image_url_is_shown_like_a_link_url() {
+        assert_eq!(
+            render("![chart](https://example.com/a.png)\n"),
+            ["chart (https://example.com/a.png)", ""]
+        );
+        // Without alt text the URL is all there is to show.
+        assert_eq!(
+            render("![](https://example.com/a.png)\n"),
+            ["https://example.com/a.png", ""]
+        );
+    }
+
+    #[test]
+    fn image_inside_a_link_shows_both_urls() {
+        assert_eq!(
+            render("[![CI](b.svg)](https://example.com/ci) ok\n"),
+            ["CI (b.svg) (https://example.com/ci) ok", ""]
+        );
+        assert_eq!(
+            render("[![](b.svg)](https://example.com/ci)\n"),
+            ["b.svg (https://example.com/ci)", ""]
+        );
+        // Text after the image still belongs to the outer link.
+        let md = "[![CI](b.svg) status](https://example.com/ci)\n";
+        assert!(span_style(md, " status")
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
     }
 
     // --- Blockquotes ---

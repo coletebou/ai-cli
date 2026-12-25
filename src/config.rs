@@ -662,6 +662,71 @@ fn deep_merge(base: &mut toml::Table, overlay: &toml::Table) {
     }
 }
 
+/// `toml::from_str` for config file text, with errors that can't leak a
+/// secret. toml's own errors quote the offending line, and the classic typo
+/// is an `api_key` with a missing quote. Such a line is located but not shown.
+fn parse_toml<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
+    toml::from_str(content).map_err(|err| {
+        let hidden = err
+            .span()
+            .and_then(|span| unquotable_position(content, span.start));
+        match hidden {
+            Some((line, column)) => anyhow!(
+                "TOML parse error at line {line}, column {column} \
+                 (line not shown, it may hold a secret)\n{}",
+                message_without_value(err.message())
+            ),
+            None => anyhow::Error::new(err),
+        }
+    })
+}
+
+/// The 1-based line and column of byte `offset`, if that line may hold a
+/// secret and so must not be quoted; `None` if it's safe to show.
+fn unquotable_position(content: &str, offset: usize) -> Option<(usize, usize)> {
+    let before = content.get(..offset).unwrap_or(content);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = content[line_start..].lines().next().unwrap_or_default();
+    if is_safe_to_quote(line) {
+        return None;
+    }
+    Some((
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    ))
+}
+
+/// Whether a config line can appear in an error message: a table header, or
+/// a plain `key = value` with no sign of a credential. Anything else, such as
+/// a key pasted on a line of its own, counts as unsafe.
+fn is_safe_to_quote(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    // A URL can carry credentials in its userinfo or query.
+    if ["key", "token", "secret", "password", "://"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return false;
+    }
+    let line = line.trim();
+    line.starts_with('[')
+        || line.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        })
+}
+
+/// Drop the value serde quotes in a type error: "invalid type: integer
+/// `1234`, expected a string" becomes "invalid type, expected a string".
+fn message_without_value(message: &str) -> String {
+    match message.split_once(", expected ") {
+        Some((found, expected)) if found.starts_with("invalid type: ") => {
+            format!("invalid type, expected {expected}")
+        }
+        _ => message.to_string(),
+    }
+}
+
 /// `OpenOptions` for creating a config file. The file can hold a plaintext
 /// `api_key`, so on Unix it's created readable by its owner only (0600).
 fn private_file_options() -> fs::OpenOptions {
@@ -772,8 +837,8 @@ impl Config {
         // Deserialize straight from the text first: toml's errors then name
         // the offending key and line, which deserializing the merged
         // `toml::Value` in `fill_builtin_provider_fields` would not.
-        let mut config: Config = toml::from_str(content)?;
-        let raw: toml::Table = toml::from_str(content)?;
+        let mut config: Config = parse_toml(content)?;
+        let raw: toml::Table = parse_toml(content)?;
         config.fill_builtin_provider_fields(&raw)?;
 
         // Migrate legacy [mode] section to [cli] / [tui_mode] — but only
@@ -1581,6 +1646,32 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains(&path.display().to_string()), "{msg}");
         assert!(msg.contains("default_mode"), "{msg}");
+    }
+
+    #[test]
+    fn parse_error_never_quotes_a_secret() {
+        let dir = TempDir::new("parse-error-secret");
+        let path = dir.0.join("config.toml");
+        for bad_line in [
+            // Missing quotes, a missing closing quote, and the wrong type.
+            "api_key = hunter2",
+            "api_key = \"hunter2",
+            "api_key = 8675309",
+            // Pasted without a key, and credentials in a URL.
+            "sk-hunter2",
+            "base_url = \"https://me:hunter2@proxy.example",
+        ] {
+            fs::write(&path, format!("[providers.openai]\n{bad_line}\n")).unwrap();
+
+            let err = Config::load_from(&path).unwrap_err();
+            for msg in [format!("{err:#}"), format!("{err:?}")] {
+                assert!(!msg.contains("hunter2"), "{msg}");
+                assert!(!msg.contains("8675309"), "{msg}");
+                // Still says where to look.
+                assert!(msg.contains(&path.display().to_string()), "{msg}");
+                assert!(msg.contains("line 2"), "{msg}");
+            }
+        }
     }
 
     #[test]

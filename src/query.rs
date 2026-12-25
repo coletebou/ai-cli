@@ -162,14 +162,17 @@ const FINAL_ROUND_INSTRUCTION: &str = "No more searches are available for this r
 /// The messages to send for `iteration` of the tool-use loop: the history,
 /// plus `FINAL_ROUND_INSTRUCTION` on the last allowed one, whose tool calls
 /// are never executed. The instruction goes on this copy only, so it doesn't
-/// persist into a chat history and discourage searching in later turns.
+/// persist into a chat history and discourage searching in later turns. The
+/// first call never gets it: with a cap of 0 or 1 nothing has been searched
+/// yet, and a model that wants to search should end in the error naming the
+/// cap rather than be told to answer without searching.
 fn messages_for_iteration(
     messages: &[ChatMessage],
     ctx: &QueryContext,
     iteration: usize,
 ) -> Vec<ChatMessage> {
     let mut request = messages.to_vec();
-    if ctx.tools.is_some() && iteration + 1 >= ctx.max_iterations {
+    if ctx.tools.is_some() && iteration > 0 && iteration + 1 >= ctx.max_iterations {
         request.push(ChatMessage::user(FINAL_ROUND_INSTRUCTION));
     }
     request
@@ -1334,9 +1337,12 @@ mod tests {
         assert!(matches!(sent[2].role, genai::chat::ChatRole::User));
         assert_eq!(sent[2].content.texts().join(""), FINAL_ROUND_INSTRUCTION);
 
-        // A cap of 0 still makes one call, which is then the final one.
-        ctx.max_iterations = 0;
-        assert_eq!(messages_for_iteration(&history, &ctx, 0).len(), 3);
+        // With a cap of 0 or 1 the only call comes before any search.
+        for cap in [0, 1] {
+            ctx.max_iterations = cap;
+            let sent = messages_for_iteration(&history, &ctx, 0);
+            assert_eq!(sent.len(), 2, "cap {cap}");
+        }
     }
 
     #[test]

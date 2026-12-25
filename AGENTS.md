@@ -8,7 +8,8 @@ this file is what an agent needs on top of them. `CLAUDE.md` only imports this f
 ## Read before changing behaviour
 
 - [README.md](README.md) "Architecture", "Retry behavior" and "Telemetry (optional)": the module
-  map, data flow, and the exact retry/telemetry env-var contract. This file doesn't repeat them.
+  map, data flow, and the exact `[retry]` config and telemetry env-var contract. This file doesn't
+  repeat them.
 - [CONTRIBUTING.md](CONTRIBUTING.md) "Before you submit a PR" and "Key invariants": the pre-PR
   checklist and the four invariants every feature PR is expected to hold.
 - `PLAN.md` is the original design doc — historical context for early decisions, not current status.
@@ -68,15 +69,14 @@ cargo test test_name                                                 # one test
 - **The full gate is `.github/workflows/ci.yml`**, on every push to `master` and every pull
   request: `fmt`, `clippy-test` (Linux + macOS matrix), `msrv` (reads `rust-version` from
   `Cargo.toml` and runs `cargo check --all-targets --locked` on exactly that toolchain), and
-  `clippy-test-windows` (skipped until a personal Windows runner exists and repo variable
-  `PERSONAL_WINDOWS_RUNNER` is `true`). There's no `workflow_dispatch` on `ci.yml` — trigger it by
-  pushing a branch or opening a PR, then `gh run watch <id> --exit-status`.
+  `clippy-test-windows` (on `windows-latest`). There's no `workflow_dispatch` on `ci.yml` — trigger
+  it by opening a PR or pushing to its branch, then `gh run watch <id> --exit-status`.
 - MSRV locally: `rustup toolchain install 1.89 && cargo +1.89 check --all-targets --locked`. Raise
   `rust-version` in the same PR as any dependency/std bump that needs it, and say why.
 - `.github/workflows/release.yml` is separate — it builds and publishes binaries on a `v*` tag push,
   or does a dry run (build + package + `install.sh` smoke test, nothing published) on
   `workflow_dispatch` or a PR touching `release.yml`/`install.sh`. Don't push a `v*` tag unless
-  asked; a real release needs the Windows leg too (gated the same way as CI's).
+  asked; a real release needs the Windows leg too.
 
 ## Running it
 

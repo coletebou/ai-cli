@@ -127,7 +127,7 @@ Or edit visually:
 ai config
 ```
 
-The config UI has sections for **CLI mode**, **TUI mode**, **Footer display**, and **Search**. Each mode has its own default provider(s) and model tier.
+The config UI has sections for **General**, **CLI mode**, **TUI mode**, **Display** (the footer), **Search**, and **Providers**. Each mode has its own default provider(s) and model tier.
 
 ### ChatGPT subscription
 
@@ -305,7 +305,7 @@ ai completions fish > ~/.config/fish/completions/ai.fish
 
 ## Listing sessions (`ai sessions`)
 
-`ai sessions` lists saved chat sessions (see [Sessions](#interactive-chat) below for how they're created), newest first, without starting a chat:
+`ai sessions` lists saved chat sessions (see [Sessions](#interactive-chat) below for how they're created), newest first and at most 20 unless you pass `--limit`, without starting a chat:
 
 ```bash
 ai sessions                   # human table: name, provider/model, turns, updated
@@ -367,7 +367,7 @@ Slash commands inside chat:
 |------------------------|-----------------------------------------------------------|
 | `/exit`, `/q`          | Quit                                                      |
 | `/clear`, `/reset`     | Clear conversation history                                |
-| `/history`             | Print the full message history                            |
+| `/history`             | Print the message history, with each message cut to 240 characters |
 | `/export [path.md]`    | Save conversation as markdown. If you omit the path, it's auto-named `chat-<timestamp>.md` (with `-1`, `-2`… if taken). It never overwrites an existing file. |
 | `/export! <path.md>`   | Same, but replace the file if it exists                   |
 | `/save [name]`         | Save the chat as a session. Without a name it keeps the session's current name, or gets a timestamp name like `chat-20260930-142501` (UTC). |
@@ -440,7 +440,7 @@ The panel keeps its conversation and uses the new model from the next turn on. A
 
 - On exit, a TUI with new turns is saved: under its session name if it was saved or loaded before, otherwise as `last-tui` (its own slot, so it never replaces chat's `last`). The terminal says where once it's restored.
 - `ai -t --continue` (`-c`) reopens the newest saved session with the providers and models its panels were on; `-p` or `-a` picks the panels instead (saved panels for other providers are named and skipped), and `-m` overrides the saved models. A chat session opens in the panel for its provider.
-- `/save [name]`, `/save! <name>`, `/load <name>` and `/sessions` work as in chat; `/sessions` names the newest few in the footer (`ai sessions` lists all). `/load` saves unsaved turns first, and `/clear` starts a new, unnamed session.
+- `/save [name]`, `/save! <name>`, `/load <name>` and `/sessions` work as in chat; `/sessions` names the newest few in the footer (`ai sessions` lists up to 20, or as many as `--limit` says). `/load` saves unsaved turns first, and `/clear` starts a new, unnamed session.
 - A restored panel shows its questions and answers (without timings) and keeps the full history, tool calls included, so the models remember the conversation.
 
 **Copying text.** Mouse capture is on (the wheel needs it), so the TUI does selection itself: drag inside one panel or the input box and the text is copied when you let go, with the selection highlighted until the next key. A selection stays inside the region it started in, so it never picks up the other panels or the borders, and dragging past a panel's top or bottom edge scrolls it to select more. Soft-wrapped rows are joined back into their original lines. The copy goes out as an OSC 52 escape (works over SSH, and through tmux with `set -g set-clipboard on`) and also through `pbcopy` / `wl-copy` / `xclip` / `xsel` when one is available. For the terminal's own selection instead, hold `Shift` (most terminals, including Ghostty) or `Option` (iTerm2) while dragging.
@@ -453,16 +453,19 @@ The panel keeps its conversation and uses the new model from the next turn on. A
 | `-a, --all`                 | Query every enabled provider that has credentials |
 | `-m, --model <id>`          | Use this model ID for every selected provider     |
 | `-s, --system <prompt>`     | System prompt / persona                           |
-| `-r, --reasoning <level>`   | `none`, `low`, `medium`, `high`, or numeric budget |
+| `-r, --reasoning <level>`   | `none`, `low`, `medium`, `high`, `xhigh`, `max`, or numeric budget (`0`-`4` mean `none`-`xhigh`) |
 | `-w, --search`              | Enable web search tool                            |
 | `--search-provider <name>`  | Override search primary (`gemini`, `exa`, `tavily`) |
 | `-t, --tui`                 | Side-by-side TUI display                          |
 | `--no-tui`                  | Disable TUI (overrides config)                    |
 | `-i, --interactive`         | Interactive chat mode                             |
+| `-c, --continue`            | Resume the last saved session (with `-i` or the TUI) |
 | `--raw`                     | No formatting, pipeable                           |
 | `--no-stream`               | Wait for complete responses                       |
 | `--no-tokens` / `--tokens`  | Hide / show token usage (overrides config)        |
 | `--no-cost`                 | Hide the estimated cost (overrides config)        |
+| `--no-stdin`                | Never read stdin as context                       |
+| `--no-expand`               | Send `@path` tokens as literal text               |
 | `--init`                    | Generate default config                           |
 
 Providers that are disabled (`enabled = false`) or have no API key are skipped. When you name one explicitly with `-p`, `ai` prints a note saying why it was skipped; if nothing is left to query, it lists every reason.
@@ -493,6 +496,9 @@ src/
 ├── ui.rs                  Ratatui TUI — interactive side-by-side chat panels
 ├── ui_sessions.rs         `ai -t` sessions: /save, /load, /sessions, exit autosave, --continue
 ├── ui_picker.rs           The TUI's model picker popup
+├── composer.rs            Layout of the TUI's input box: wrapping, cursor, Up/Down
+├── selection.rs           Mouse text selection in the TUI
+├── clipboard.rs           Clipboard writes: OSC 52 and the native tools
 ├── term.rs                Terminal guard for the full-screen UIs
 ├── diag.rs                Diagnostics held back while a full-screen UI is up
 ├── models.rs              OpenRouter model listing

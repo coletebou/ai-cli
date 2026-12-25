@@ -642,6 +642,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
 
+    // Footer labels for -r, per provider: not every one is sent the level.
+    let reasoning_labels = match (&reasoning_effort, &reasoning_str) {
+        (Some(effort), Some(label)) => manager.reasoning_labels(&providers_to_query, effort, label),
+        _ => display::ReasoningLabels::new(),
+    };
+
     // Determine system prompt
     let system_prompt = cli
         .system
@@ -794,7 +800,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             ctx,
             footer,
             initial,
-            reasoning_str,
+            reasoning_labels,
             cli.continue_session,
             !cli.no_expand,
         )
@@ -828,14 +834,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         // order is deterministic for scripts.)
         let rx = query::stream_all(Arc::clone(&manager), providers_to_query.clone(), ctx).await;
 
-        display::display_streaming(
-            rx,
-            &providers_to_query,
-            &footer,
-            cli.raw,
-            reasoning_str.clone(),
-        )
-        .await
+        display::display_streaming(rx, &providers_to_query, &footer, cli.raw, reasoning_labels)
+            .await
     } else {
         // Non-streaming mode
         let responses = query::query_all(Arc::clone(&manager), providers_to_query, ctx).await;
@@ -843,7 +843,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         if cli.raw {
             display::print_raw_responses(&responses);
         } else {
-            display::print_responses(&responses, &footer, reasoning_str.as_deref());
+            display::print_responses(&responses, &footer, &reasoning_labels);
         }
         responses.iter().any(|r| r.is_error())
     };

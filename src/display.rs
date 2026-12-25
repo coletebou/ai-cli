@@ -4,6 +4,7 @@ use crate::providers::{Provider, ProviderResponse};
 use crate::query::StreamEvent;
 use colored::Colorize;
 use crossterm::terminal;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use termimad::MadSkin;
 use tokio::sync::mpsc;
@@ -71,6 +72,10 @@ fn print_block_header(name: &str, status: Option<&str>, color: colored::Color) {
 pub fn print_header(provider: &Provider, status: &str) {
     print_block_header(&provider.display_name, Some(status), provider.color);
 }
+
+/// Footer reasoning label per provider display name, from
+/// `ProviderManager::reasoning_labels`. Empty when `-r` wasn't given.
+pub type ReasoningLabels = HashMap<String, String>;
 
 pub fn format_reasoning(reasoning: Option<&str>) -> String {
     reasoning.unwrap_or("none").to_string()
@@ -220,7 +225,14 @@ pub fn print_error(error: &str) {
     println!("{} {}", "Error:".red().bold(), error.red());
 }
 
-pub fn print_response(response: &ProviderResponse, footer: &FooterConfig, reasoning: Option<&str>) {
+pub fn print_response(
+    response: &ProviderResponse,
+    footer: &FooterConfig,
+    reasoning: &ReasoningLabels,
+) {
+    let reasoning = reasoning
+        .get(&response.provider.display_name)
+        .map(String::as_str);
     if let Some(error) = &response.error {
         print_header(&response.provider, "error");
         print_error(error);
@@ -249,7 +261,7 @@ pub fn print_response(response: &ProviderResponse, footer: &FooterConfig, reason
 pub fn print_responses(
     responses: &[ProviderResponse],
     footer: &FooterConfig,
-    reasoning: Option<&str>,
+    reasoning: &ReasoningLabels,
 ) {
     for response in responses {
         print_response(response, footer, reasoning);
@@ -402,7 +414,7 @@ pub struct StreamingDisplay {
     /// each provider's whole answer and printing it when complete (several
     /// providers, whose chunks would otherwise interleave).
     progressive: bool,
-    reasoning: Option<String>,
+    reasoning: ReasoningLabels,
     provider_buffers: std::collections::HashMap<String, ProviderBuffer>,
     // Provider colors lookup
     provider_colors: std::collections::HashMap<String, colored::Color>,
@@ -416,7 +428,7 @@ impl StreamingDisplay {
         providers: &[Provider],
         footer: FooterConfig,
         raw_mode: bool,
-        reasoning: Option<String>,
+        reasoning: ReasoningLabels,
     ) -> Self {
         // Build lookup map for provider colors
         let provider_colors: std::collections::HashMap<String, colored::Color> = providers
@@ -501,7 +513,7 @@ impl StreamingDisplay {
                     "[model: {} | time: {} | reasoning: {}]",
                     model,
                     format_duration(duration_ms),
-                    format_reasoning(self.reasoning.as_deref())
+                    format_reasoning(self.reasoning.get(&provider).map(String::as_str))
                 );
             }
             StreamEvent::Error {
@@ -596,7 +608,7 @@ impl StreamingDisplay {
                     output_tokens,
                     duration_ms,
                     &self.footer,
-                    self.reasoning.as_deref(),
+                    self.reasoning.get(&provider).map(String::as_str),
                 ) {
                     println!("{}", text.dimmed());
                 }
@@ -700,7 +712,7 @@ impl StreamingDisplay {
                     output_tokens,
                     duration_ms,
                     &self.footer,
-                    self.reasoning.as_deref(),
+                    self.reasoning.get(&provider).map(String::as_str),
                 ) {
                     println!("{}", text.dimmed());
                 }
@@ -781,7 +793,7 @@ pub async fn display_streaming(
     providers: &[Provider],
     footer: &FooterConfig,
     raw_mode: bool,
-    reasoning: Option<String>,
+    reasoning: ReasoningLabels,
 ) -> bool {
     let mut display = StreamingDisplay::new(providers, footer.clone(), raw_mode, reasoning);
     let mut any_error = false;
@@ -1124,7 +1136,7 @@ mod tests {
             provider("CLAUDE", "claude-haiku-4-5"),
             provider("GPT", "gpt-5-nano"),
         ];
-        let mut display = StreamingDisplay::new(&providers, cost_footer(), false, None);
+        let mut display = StreamingDisplay::new(&providers, cost_footer(), false, HashMap::new());
         for p in &providers {
             display.handle_event(StreamEvent::Start {
                 provider: p.display_name.clone(),
@@ -1148,7 +1160,8 @@ mod tests {
         assert_eq!(display.total_line().as_deref(), Some("total: $0.00395"));
 
         // A single provider streams progressively and never prints a total.
-        let mut single = StreamingDisplay::new(&providers[..1], cost_footer(), false, None);
+        let mut single =
+            StreamingDisplay::new(&providers[..1], cost_footer(), false, HashMap::new());
         single.handle_event(StreamEvent::Done {
             provider: "CLAUDE".to_string(),
             model: "claude-haiku-4-5".to_string(),

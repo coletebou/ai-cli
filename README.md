@@ -453,7 +453,7 @@ The panel keeps its conversation and uses the new model from the next turn on. A
 | `-a, --all`                 | Query every enabled provider that has credentials |
 | `-m, --model <id>`          | Use this model ID for every selected provider     |
 | `-s, --system <prompt>`     | System prompt / persona                           |
-| `-r, --reasoning <level>`   | `none`, `low`, `medium`, `high`, or numeric budget |
+| `-r, --reasoning <level>`   | `none`, `low`, `medium`, `high`, or numeric budget; the footer says `n/a` where the level isn't sent |
 | `-w, --search`              | Enable web search tool                            |
 | `--search-provider <name>`  | Override search primary (`gemini`, `exa`, `tavily`) |
 | `-t, --tui`                 | Side-by-side TUI display                          |

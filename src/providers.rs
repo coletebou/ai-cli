@@ -993,6 +993,73 @@ impl ProviderManager {
         )
     }
 
+    /// Options for an xAI request that asked for no reasoning: the same,
+    /// without the effort. genai sends `reasoning_effort: none`, which xAI's
+    /// reasoning models (grok-4.7) reject with HTTP 400, so the field has to
+    /// be left out. `None` leaves the options as they are.
+    fn xai_request_options(
+        &self,
+        provider: &Provider,
+        options: Option<&ChatOptions>,
+    ) -> Option<ChatOptions> {
+        let options = options?;
+        if !matches!(options.reasoning_effort, Some(ReasoningEffort::Zero))
+            || self.adapter_of(provider) != AdapterKind::Xai
+        {
+            return None;
+        }
+        let mut options = options.clone();
+        options.reasoning_effort = None;
+        Some(options)
+    }
+
+    /// The genai adapter that serves this provider's model.
+    fn adapter_of(&self, provider: &Provider) -> AdapterKind {
+        let model_id = self.router.model_for(&provider.name, &provider.model);
+        let guess = AdapterKind::from_model(&model_id).unwrap_or(AdapterKind::OpenAI);
+        self.router.route(&model_id, guess).adapter_kind
+    }
+
+    /// Whether an explicit `-r` effort is part of the request sent to this
+    /// provider. The Bedrock Converse client has no reasoning setting, the
+    /// OpenAI-style APIs take named levels but no token budget, and "none"
+    /// is left out for xAI (see [`Self::xai_request_options`]).
+    fn sends_reasoning(&self, provider: &Provider, effort: &ReasoningEffort) -> bool {
+        if self.bedrock_for(provider).is_some() {
+            return false;
+        }
+        match self.adapter_of(provider) {
+            AdapterKind::Xai => {
+                !matches!(effort, ReasoningEffort::Zero | ReasoningEffort::Budget(_))
+            }
+            AdapterKind::OpenAI | AdapterKind::OpenAIResp => {
+                !matches!(effort, ReasoningEffort::Budget(_))
+            }
+            _ => true,
+        }
+    }
+
+    /// Footer reasoning labels for an explicit `-r`, by provider display
+    /// name: `label`, or "n/a" where the level isn't sent.
+    pub fn reasoning_labels(
+        &self,
+        providers: &[Provider],
+        effort: &ReasoningEffort,
+        label: &str,
+    ) -> HashMap<String, String> {
+        providers
+            .iter()
+            .map(|p| {
+                let shown = if self.sends_reasoning(p, effort) {
+                    label
+                } else {
+                    "n/a"
+                };
+                (p.display_name.clone(), shown.to_string())
+            })
+            .collect()
+    }
+
     fn retry_cfg(&self) -> &RetryConfig {
         &self.config.retry
     }
@@ -1034,8 +1101,10 @@ impl ProviderManager {
         }
         let model = provider.model.as_str();
         let model_id = self.router.model_for(&provider.name, model);
-        let tool_options = self.tool_request_options(provider, options, tools.is_some());
-        let options = tool_options.as_ref().or(options);
+        let adjusted_options = self
+            .tool_request_options(provider, options, tools.is_some())
+            .or_else(|| self.xai_request_options(provider, options));
+        let options = adjusted_options.as_ref().or(options);
         let cfg = self.retry_cfg();
         let mut attempt: u32 = 0;
         loop {
@@ -1095,8 +1164,10 @@ impl ProviderManager {
             .transpose()?;
         let model = provider.model.as_str();
         let model_id = self.router.model_for(&provider.name, model);
-        let tool_options = self.tool_request_options(provider, options, tools.is_some());
-        let options = tool_options.as_ref().or(options);
+        let adjusted_options = self
+            .tool_request_options(provider, options, tools.is_some())
+            .or_else(|| self.xai_request_options(provider, options));
+        let options = adjusted_options.as_ref().or(options);
         let cfg = self.retry_cfg();
         let mut attempt: u32 = 0;
         loop {
@@ -1805,6 +1876,78 @@ mod tests {
         assert!(manager
             .tool_request_options(direct, Some(&plain), true)
             .is_none());
+    }
+
+    #[test]
+    fn xai_requests_leave_out_reasoning_none_and_keep_levels() {
+        let manager = ProviderManager::new(
+            config_with(vec![
+                ("xai", routed_provider("grok-4.7", None, None)),
+                ("openai", routed_provider("gpt-5-nano", None, None)),
+            ]),
+            ModelTier::Fast,
+        )
+        .unwrap();
+        let xai = &manager.providers["xai"];
+        let none = ChatOptions::default()
+            .with_capture_usage(true)
+            .with_reasoning_effort(ReasoningEffort::Zero);
+
+        let adjusted = manager
+            .xai_request_options(xai, Some(&none))
+            .expect("xAI rejects reasoning_effort: none");
+        assert!(adjusted.reasoning_effort.is_none());
+        assert_eq!(adjusted.capture_usage, Some(true), "other options kept");
+
+        // Also for a model picked at runtime with -m.
+        let mut unlisted = xai.clone();
+        unlisted.model = "grok-next".to_string();
+        assert!(manager
+            .xai_request_options(&unlisted, Some(&none))
+            .is_some());
+
+        // Real levels, no options and other providers: unchanged.
+        let high = ChatOptions::default().with_reasoning_effort(ReasoningEffort::High);
+        assert!(manager.xai_request_options(xai, Some(&high)).is_none());
+        assert!(manager.xai_request_options(xai, None).is_none());
+        assert!(manager
+            .xai_request_options(&manager.providers["openai"], Some(&none))
+            .is_none());
+    }
+
+    #[test]
+    fn reasoning_labels_say_na_where_the_level_is_not_sent() {
+        // The Bedrock client only needs its token variable to be set; PATH
+        // always is, and nothing is sent.
+        let mut bedrock = routed_provider(
+            "us.amazon.nova-pro-v1:0",
+            None,
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        );
+        bedrock.api_key_env = Some("PATH".to_string());
+        let manager = ProviderManager::new(
+            config_with(vec![
+                ("xai", routed_provider("grok-4.7", None, None)),
+                ("openai", routed_provider("gpt-5-nano", None, None)),
+                ("anthropic", routed_provider("claude-haiku-4-5", None, None)),
+                ("bedrock", bedrock),
+            ]),
+            ModelTier::Fast,
+        )
+        .unwrap();
+        let label = |name: &str, effort: ReasoningEffort| {
+            let provider = manager.providers[name].clone();
+            let key = provider.display_name.clone();
+            let labels = manager.reasoning_labels(&[provider], &effort, "asked");
+            labels[&key].clone()
+        };
+        assert_eq!(label("xai", ReasoningEffort::High), "asked");
+        assert_eq!(label("xai", ReasoningEffort::Zero), "n/a");
+        assert_eq!(label("xai", ReasoningEffort::Budget(4096)), "n/a");
+        assert_eq!(label("openai", ReasoningEffort::Zero), "asked");
+        assert_eq!(label("openai", ReasoningEffort::Budget(4096)), "n/a");
+        assert_eq!(label("anthropic", ReasoningEffort::Budget(4096)), "asked");
+        assert_eq!(label("bedrock", ReasoningEffort::High), "n/a");
     }
 
     #[test]

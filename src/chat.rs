@@ -1,5 +1,5 @@
 use crate::config::FooterConfig;
-use crate::display::StreamingDisplay;
+use crate::display::{ReasoningLabels, StreamingDisplay};
 use crate::providers::{Provider, ProviderManager};
 use crate::query::{stream_with_messages, QueryContext, StreamEvent};
 use crate::sessions::{self, SessionStore, Tracker};
@@ -1008,7 +1008,7 @@ async fn run_turn(
     messages: Vec<ChatMessage>,
     ctx: QueryContext,
     footer: FooterConfig,
-    reasoning: Option<String>,
+    reasoning: ReasoningLabels,
 ) -> Option<Vec<ChatMessage>> {
     let (tx, mut rx) = mpsc::channel::<StreamEvent>(100);
 
@@ -1071,7 +1071,7 @@ async fn run_turn(
     }
 }
 
-/// Entry point for interactive chat mode. `reasoning` is the display label
+/// Entry point for interactive chat mode. `reasoning` holds the display label
 /// for the `-r` level, shown in each turn's footer. `continue_session`
 /// (`--continue`) starts from the most recently updated saved session.
 /// `expand_file_refs` is false under `--no-expand`, for every turn.
@@ -1082,7 +1082,7 @@ pub async fn run_interactive(
     ctx: QueryContext,
     footer: FooterConfig,
     initial_question: Option<String>,
-    reasoning: Option<String>,
+    reasoning: ReasoningLabels,
     continue_session: bool,
     expand_file_refs: bool,
 ) -> Result<()> {

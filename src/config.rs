@@ -699,8 +699,10 @@ fn describe_position(content: &str, offset: usize) -> String {
     }
 }
 
-/// Drop the value serde quotes in its errors: "invalid type: integer `1234`,
-/// expected a string" becomes "invalid type, expected a string".
+/// Drop anything taken from the file out of a toml error message. The value
+/// serde quotes goes: "invalid type: integer `1234`, expected a string"
+/// becomes "invalid type, expected a string". Parser messages are kept line by
+/// line, and only the wordings known not to repeat the file's text.
 fn message_without_value(message: &str) -> String {
     for kind in ["invalid type", "invalid value", "unknown variant"] {
         if message.starts_with(kind) {
@@ -711,7 +713,37 @@ fn message_without_value(message: &str) -> String {
             };
         }
     }
-    message.to_string()
+
+    // Fixed wordings: what was being parsed, what would have been accepted.
+    const SAFE_PREFIXES: [&str; 7] = [
+        "invalid ",
+        "expected ",
+        "wanted ",
+        "missing field ",
+        "number too ",
+        "value is out of range",
+        "recursion limit exceeded",
+    ];
+    let mut reasons = Vec::new();
+    for line in message.lines() {
+        // These two name keys, which can be a pasted secret or a URL too.
+        // Stop there: a quoted key can hold a newline.
+        if line.starts_with("duplicate key") {
+            reasons.push("duplicate key");
+            break;
+        }
+        if line.starts_with("dotted key") {
+            reasons.push("dotted key extends a value that is not a table");
+            break;
+        }
+        if SAFE_PREFIXES.iter().any(|prefix| line.starts_with(prefix)) {
+            reasons.push(line);
+        }
+    }
+    if reasons.is_empty() {
+        return "invalid TOML".to_string();
+    }
+    reasons.join("\n")
 }
 
 /// `OpenOptions` for creating a config file. The file can hold a plaintext
@@ -1654,6 +1686,9 @@ mod tests {
             "enabled = \"hunter2\"",
             "enabled = \"a, expected hunter2\"",
             "auth_mode = \"hunter2\"",
+            // toml names the key in these errors.
+            "limits = { hunter2 = 1, hunter2 = 2 }",
+            "limits = { hunter2 = 1, hunter2.max = 2 }",
         ] {
             fs::write(&path, format!("[providers.openai]\n{bad_line}\n")).unwrap();
 
@@ -1666,6 +1701,18 @@ mod tests {
                 assert!(msg.contains("line 2"), "{msg}");
             }
         }
+    }
+
+    #[test]
+    fn unrecognized_parse_message_is_not_repeated() {
+        assert_eq!(
+            message_without_value("cannot use `hunter2` here"),
+            "invalid TOML"
+        );
+        assert_eq!(
+            message_without_value("invalid table header\nduplicate key `a\ninvalid hunter2`"),
+            "invalid table header\nduplicate key"
+        );
     }
 
     #[test]

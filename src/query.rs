@@ -153,6 +153,28 @@ fn build_initial_messages(question: &str, system_prompt: Option<&str>) -> Vec<Ch
     messages
 }
 
+/// Sent with the last allowed model call of a search run. The tools stay
+/// defined on that call because Anthropic and Bedrock reject a history with
+/// tool-use blocks when no tools are.
+const FINAL_ROUND_INSTRUCTION: &str = "No more searches are available for this reply. \
+     Do not call any tools. Answer now, using the information above.";
+
+/// The messages to send for `iteration` of the tool-use loop: the history,
+/// plus `FINAL_ROUND_INSTRUCTION` on the last allowed one, whose tool calls
+/// are never executed. The instruction goes on this copy only, so it doesn't
+/// persist into a chat history and discourage searching in later turns.
+fn messages_for_iteration(
+    messages: &[ChatMessage],
+    ctx: &QueryContext,
+    iteration: usize,
+) -> Vec<ChatMessage> {
+    let mut request = messages.to_vec();
+    if ctx.tools.is_some() && iteration + 1 >= ctx.max_iterations {
+        request.push(ChatMessage::user(FINAL_ROUND_INSTRUCTION));
+    }
+    request
+}
+
 fn build_options(ctx: &QueryContext) -> ChatOptions {
     // Always capture usage: genai's streamers only report token counts in
     // `StreamEnd.captured_usage` when this is set (and only then ask
@@ -329,7 +351,7 @@ pub async fn query_single(
         let response = match manager
             .exec_chat(
                 provider,
-                messages.clone(),
+                messages_for_iteration(&messages, ctx, iteration),
                 Some(&options),
                 ctx.tools.clone(),
             )
@@ -452,6 +474,7 @@ async fn stream_bedrock(
     let mut final_text = String::new();
     // Why the final answer is incomplete, if Bedrock said so (stopReason).
     let mut final_note: Option<&'static str> = None;
+    let mut hit_search_cap = false;
 
     // Per-call streaming state. Declared here so helpers below can borrow.
     for iteration in 0..ctx.max_iterations.max(1) {
@@ -468,7 +491,7 @@ async fn stream_bedrock(
             attempt += 1;
             // Spin up a child channel that the Bedrock client drives.
             let (child_tx, mut child_rx) = mpsc::channel::<BE>(64);
-            let msgs_clone = messages.clone();
+            let request_messages = messages_for_iteration(&messages, ctx, iteration);
             let tools = ctx.tools.clone();
             let model_for_call = model.clone();
             // The system prompt already rides in `messages` (every caller
@@ -478,7 +501,7 @@ async fn stream_bedrock(
                 bedrock
                     .converse_stream(
                         &model_for_call,
-                        &msgs_clone,
+                        &request_messages,
                         None,
                         tools.as_deref(),
                         child_tx,
@@ -604,6 +627,7 @@ async fn stream_bedrock(
                     .await;
             }
             final_text = iter_text;
+            hit_search_cap = !no_tools && !no_search;
             break;
         }
 
@@ -646,7 +670,7 @@ async fn stream_bedrock(
             .send(StreamEvent::Error {
                 provider: provider_name,
                 model,
-                error: empty_bedrock_response_error(final_note),
+                error: empty_bedrock_response_error(final_note, hit_search_cap, ctx.max_iterations),
                 duration_ms,
             })
             .await;
@@ -754,10 +778,16 @@ async fn handle_bedrock_event(
 
 /// The error for a Bedrock answer with no text. When Bedrock said why
 /// (a guardrail or content filter removed everything, or the context window
-/// ran out), say that rather than a generic "empty response".
-fn empty_bedrock_response_error(stop_note: Option<&str>) -> String {
+/// ran out), say that rather than a generic "empty response". Otherwise, a
+/// search loop that ran out of rounds gets the same error as on genai.
+fn empty_bedrock_response_error(
+    stop_note: Option<&str>,
+    hit_search_cap: bool,
+    max_iterations: usize,
+) -> String {
     match stop_note {
         Some(note) => format!("Bedrock returned no text: {}", note),
+        None if hit_search_cap => empty_response_error(true, max_iterations),
         None => "Bedrock returned an empty response (no text content)".to_string(),
     }
 }
@@ -795,13 +825,15 @@ async fn query_single_bedrock(
     let mut total_output: Option<i32> = None;
     let mut final_text = String::new();
     let mut final_note: Option<&'static str> = None;
+    let mut hit_search_cap = false;
 
     for iteration in 0..ctx.max_iterations.max(1) {
+        let request_messages = messages_for_iteration(&messages, ctx, iteration);
         let outcome = match manager
             .exec_bedrock_converse(
                 bedrock,
                 &provider.model,
-                &messages,
+                &request_messages,
                 None, // already in `messages`; see stream_bedrock
                 ctx.tools.as_deref(),
             )
@@ -832,6 +864,7 @@ async fn query_single_bedrock(
             || iteration + 1 >= ctx.max_iterations
         {
             (final_text, final_note) = bedrock_terminal_answer(&outcome);
+            hit_search_cap = !outcome.tool_calls.is_empty() && ctx.search_client.is_some();
             break;
         }
 
@@ -858,7 +891,7 @@ async fn query_single_bedrock(
         return ProviderResponse::error(
             provider.clone(),
             provider.model.clone(),
-            empty_bedrock_response_error(final_note),
+            empty_bedrock_response_error(final_note, hit_search_cap, ctx.max_iterations),
             duration_ms,
         );
     }
@@ -979,7 +1012,7 @@ pub async fn stream_with_messages(
             _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
             r = manager.exec_chat_stream(
                 provider,
-                messages.clone(),
+                messages_for_iteration(&messages, ctx, iteration),
                 Some(&options),
                 ctx.tools.clone(),
             ) => r,
@@ -1270,9 +1303,40 @@ mod tests {
     #[test]
     fn empty_bedrock_answers_explain_why_when_bedrock_said() {
         let with_note =
-            empty_bedrock_response_error(Some("response stopped by a Bedrock guardrail"));
+            empty_bedrock_response_error(Some("response stopped by a Bedrock guardrail"), true, 5);
         assert!(with_note.contains("guardrail"), "got: {}", with_note);
-        assert!(empty_bedrock_response_error(None).contains("empty response"));
+        assert!(empty_bedrock_response_error(None, false, 5).contains("empty response"));
+    }
+
+    #[test]
+    fn empty_bedrock_answers_name_the_search_cap() {
+        let msg = empty_bedrock_response_error(None, true, 5);
+        assert!(msg.contains("stopped after 4 search rounds"), "{msg}");
+        assert!(msg.contains("[search] max_iterations"), "{msg}");
+    }
+
+    #[test]
+    fn final_search_round_asks_for_an_answer() {
+        let history = [ChatMessage::system("sys"), ChatMessage::user("q")];
+        let mut ctx = QueryContext::new("q");
+        ctx.max_iterations = 3;
+
+        // Without tools there is no search loop to wind down.
+        assert_eq!(messages_for_iteration(&history, &ctx, 2).len(), 2);
+
+        ctx.tools = Some(vec![crate::search::web_search_tool()]);
+        for iteration in 0..2 {
+            let sent = messages_for_iteration(&history, &ctx, iteration);
+            assert_eq!(sent.len(), 2, "iteration {iteration}");
+        }
+        let sent = messages_for_iteration(&history, &ctx, 2);
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(sent[2].role, genai::chat::ChatRole::User));
+        assert_eq!(sent[2].content.texts().join(""), FINAL_ROUND_INSTRUCTION);
+
+        // A cap of 0 still makes one call, which is then the final one.
+        ctx.max_iterations = 0;
+        assert_eq!(messages_for_iteration(&history, &ctx, 0).len(), 3);
     }
 
     #[test]
@@ -1299,7 +1363,7 @@ mod tests {
         let (text, note) = bedrock_terminal_answer(&outcome("", "guardrail_intervened"));
         assert!(text.is_empty());
         assert_eq!(
-            empty_bedrock_response_error(note),
+            empty_bedrock_response_error(note, false, 5),
             "Bedrock returned no text: response stopped by a Bedrock guardrail"
         );
 

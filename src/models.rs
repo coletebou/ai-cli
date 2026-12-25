@@ -3,6 +3,7 @@ use crate::search::{http_client, HTTP_CONNECT_TIMEOUT};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -43,18 +44,18 @@ struct OpenRouterResponse {
     data: Vec<OpenRouterModel>,
 }
 
+/// Only `id` is required. The other fields are kept as raw JSON and read
+/// leniently in `into_model_infos`, so one row with a missing or oddly typed
+/// field shows "—" there instead of failing the whole listing.
 #[derive(Debug, Deserialize)]
 struct OpenRouterModel {
     id: String,
-    name: String,
-    context_length: Option<u64>,
-    pricing: Option<OpenRouterPricing>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenRouterPricing {
-    prompt: Option<String>,
-    completion: Option<String>,
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    context_length: Value,
+    #[serde(default)]
+    pricing: Value,
 }
 
 /// Where the model cache is written: the platform cache dir
@@ -133,21 +134,32 @@ async fn fetch_openrouter_models(api_key: Option<&str>) -> Result<Vec<ModelInfo>
         .await
         .context("Failed to parse OpenRouter response")?;
 
-    let models = resp
-        .data
+    Ok(into_model_infos(resp))
+}
+
+/// Convert OpenRouter's response rows into the shape we cache and print.
+fn into_model_infos(resp: OpenRouterResponse) -> Vec<ModelInfo> {
+    resp.data
         .into_iter()
         .map(|m| ModelInfo {
-            id: m.id,
-            name: m.name,
-            context_length: m.context_length,
-            pricing: m.pricing.map(|p| ModelPricing {
-                prompt: p.prompt,
-                completion: p.completion,
+            name: m.name.as_str().unwrap_or(&m.id).to_string(),
+            context_length: m.context_length.as_u64(),
+            pricing: m.pricing.is_object().then(|| ModelPricing {
+                prompt: price_string(&m.pricing["prompt"]),
+                completion: price_string(&m.pricing["completion"]),
             }),
+            id: m.id,
         })
-        .collect();
+        .collect()
+}
 
-    Ok(models)
+/// A price as text, whether OpenRouter sent a string (the norm) or a number.
+fn price_string(price: &Value) -> Option<String> {
+    match price {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// A model is free only when both prices are known to be zero. A missing or
@@ -428,6 +440,51 @@ mod tests {
             ..model_with_pricing(None, None)
         };
         assert!(!is_free(&no_pricing));
+    }
+
+    #[test]
+    fn one_odd_row_does_not_fail_the_whole_listing() {
+        let body = r#"{"data": [
+            {"id": "a/good", "name": "Good", "context_length": 8192,
+             "pricing": {"prompt": "0.000003", "completion": "0"}},
+            {"id": "b/no-name"},
+            {"id": "c/nulls", "name": null, "context_length": null, "pricing": null},
+            {"id": "d/negative-context", "name": "D", "context_length": -1},
+            {"id": "e/numeric-price", "name": "E",
+             "pricing": {"prompt": 0.000003, "completion": 0}}
+        ]}"#;
+        let resp: OpenRouterResponse = serde_json::from_str(body).unwrap();
+        let models = into_model_infos(resp);
+
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "a/good",
+                "b/no-name",
+                "c/nulls",
+                "d/negative-context",
+                "e/numeric-price"
+            ]
+        );
+        assert_eq!(models[0].name, "Good");
+        assert_eq!(models[0].context_length, Some(8192));
+        // A nameless model is still searchable and usable by its ID.
+        assert_eq!(models[1].name, "b/no-name");
+        assert_eq!(models[2].name, "c/nulls");
+        assert!(models[2].pricing.is_none());
+        assert_eq!(models[3].context_length, None);
+
+        let shown = |m: &ModelInfo| {
+            let p = m.pricing.as_ref().unwrap();
+            (
+                format_price(p.prompt.as_deref()),
+                format_price(p.completion.as_deref()),
+            )
+        };
+        let expected = ("$3.00".to_string(), "free".to_string());
+        assert_eq!(shown(&models[0]), expected);
+        assert_eq!(shown(&models[4]), expected);
     }
 
     #[test]

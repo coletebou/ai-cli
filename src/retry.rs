@@ -160,10 +160,10 @@ pub fn effective_delay(cfg: &RetryConfig, attempt: u32, retry_after: Option<Dura
     }
 }
 
-/// Exponential backoff: base << (attempt-1), capped at `max`. Attempt starts at 1.
+/// Exponential backoff: base * 2^(attempt-1), capped at `max`. Attempt starts at 1.
 pub fn backoff(cfg: &RetryConfig, attempt: u32) -> Duration {
-    let shift = (attempt.saturating_sub(1)).min(10);
-    let ms = cfg.base_ms.saturating_mul(1u64 << shift);
+    let factor = 2u64.saturating_pow(attempt.saturating_sub(1));
+    let ms = cfg.base_ms.saturating_mul(factor);
     Duration::from_millis(ms.min(cfg.max_delay_ms))
 }
 
@@ -190,6 +190,22 @@ mod tests {
         // capped
         assert_eq!(backoff(&c, 6), Duration::from_millis(5000));
         assert_eq!(backoff(&c, 100), Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn backoff_keeps_doubling_until_a_high_ceiling() {
+        // The configured ceiling is the only limit: a small base with a large
+        // `max_delay_ms` must not level off partway there.
+        let c = cfg(1, 5_000, 20);
+        assert_eq!(backoff(&c, 11), Duration::from_millis(1024));
+        assert_eq!(backoff(&c, 12), Duration::from_millis(2048));
+        assert_eq!(backoff(&c, 13), Duration::from_millis(4096));
+        assert_eq!(backoff(&c, 14), Duration::from_millis(5000));
+        // Extreme attempts and settings saturate instead of overflowing.
+        assert_eq!(backoff(&c, u32::MAX), Duration::from_millis(5000));
+        let huge = cfg(u64::MAX, u64::MAX, u32::MAX);
+        assert_eq!(backoff(&huge, u32::MAX), Duration::from_millis(u64::MAX));
+        assert_eq!(backoff(&cfg(0, 5_000, 5), u32::MAX), Duration::ZERO);
     }
 
     fn is_yes(r: Retryable) -> bool {

@@ -1230,38 +1230,9 @@ fn draw_composer(frame: &mut Frame, app: &mut App, layout: &ComposerLayout, area
     }
 }
 
-/// Give panels distinct display names. Stream events are routed to panels
-/// by name, so two providers sharing a first alias would otherwise both feed
-/// the first panel and leave the second "streaming" forever.
-///
-/// The first provider with a name keeps it; later ones get the lowest free
-/// ` (n)` suffix. Every configured name is reserved up front so a generated
-/// name can't collide with one a later provider was configured with (aliases
-/// `X`, `X`, `X (2)` become `X`, `X (3)`, `X (2)`).
-fn dedupe_display_names(providers: &mut [Provider]) {
-    use std::collections::HashSet;
-    let configured: HashSet<String> = providers.iter().map(|p| p.display_name.clone()).collect();
-    let mut taken: HashSet<String> = HashSet::new();
-    for p in providers.iter_mut() {
-        if taken.insert(p.display_name.clone()) {
-            continue;
-        }
-        let mut n = 2;
-        let unique = loop {
-            let name = format!("{} ({})", p.display_name, n);
-            if !configured.contains(&name) && !taken.contains(&name) {
-                break name;
-            }
-            n += 1;
-        };
-        taken.insert(unique.clone());
-        p.display_name = unique;
-    }
-}
-
 pub async fn run_tui(
     manager: Arc<ProviderManager>,
-    mut providers: Vec<Provider>,
+    providers: Vec<Provider>,
     ctx: QueryContext,
     initial_question: &str,
     show_tokens: bool,
@@ -1273,8 +1244,6 @@ pub async fn run_tui(
             "TUI mode requires an interactive terminal. Use default streaming mode instead."
         );
     }
-
-    dedupe_display_names(&mut providers);
 
     // Spawn a task per panel; each owns its own history and listens on its
     // own mpsc<PanelCommand>. Stream events from all panels fan in to a
@@ -2486,27 +2455,6 @@ pub(super) mod tests {
         let copied = take_copied();
         assert_eq!(copied.len(), 1);
         assert!(copied[0].lines().count() > inner.height as usize);
-    }
-
-    #[test]
-    fn duplicate_display_names_are_made_unique() {
-        let mut providers = vec![fake_provider("X"), fake_provider("X"), fake_provider("Y")];
-        dedupe_display_names(&mut providers);
-        let names: Vec<&str> = providers.iter().map(|p| p.display_name.as_str()).collect();
-        assert_eq!(names, ["X", "X (2)", "Y"]);
-    }
-
-    #[test]
-    fn generated_names_skip_configured_ones() {
-        let mut providers = vec![
-            fake_provider("X"),
-            fake_provider("X"),
-            fake_provider("X (2)"),
-            fake_provider("X"),
-        ];
-        dedupe_display_names(&mut providers);
-        let names: Vec<&str> = providers.iter().map(|p| p.display_name.as_str()).collect();
-        assert_eq!(names, ["X", "X (3)", "X (2)", "X (4)"]);
     }
 
     #[test]

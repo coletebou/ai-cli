@@ -906,6 +906,7 @@ impl ProviderManager {
             providers.push(provider.clone());
         }
 
+        dedupe_display_names(&mut providers);
         ProviderSelection { providers, skipped }
     }
 
@@ -1252,6 +1253,36 @@ impl ProviderResponse {
     }
 }
 
+/// Give the selected providers distinct display names. Stream events identify
+/// their provider by display name, so two providers sharing a first alias
+/// would otherwise be mixed up: one-shot streaming would merge their answers
+/// into one block, and the TUI would feed both to the first panel.
+///
+/// The first provider with a name keeps it; later ones get the lowest free
+/// ` (n)` suffix. Every configured name is reserved up front so a generated
+/// name can't collide with one a later provider was configured with (aliases
+/// `X`, `X`, `X (2)` become `X`, `X (3)`, `X (2)`).
+fn dedupe_display_names(providers: &mut [Provider]) {
+    use std::collections::HashSet;
+    let configured: HashSet<String> = providers.iter().map(|p| p.display_name.clone()).collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    for p in providers.iter_mut() {
+        if taken.insert(p.display_name.clone()) {
+            continue;
+        }
+        let mut n = 2;
+        let unique = loop {
+            let name = format!("{} ({})", p.display_name, n);
+            if !configured.contains(&name) && !taken.contains(&name) {
+                break name;
+            }
+            n += 1;
+        };
+        taken.insert(unique.clone());
+        p.display_name = unique;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1402,6 +1433,61 @@ mod tests {
             .collect();
         // [default].providers first, then the rest alphabetically.
         assert_eq!(names, ["CLAUDE", "A", "Z"]);
+    }
+
+    #[test]
+    fn selected_providers_sharing_a_first_alias_get_distinct_names() {
+        // One-shot streaming keys its buffers by display name, so a shared
+        // first alias used to merge two answers into one block.
+        let mut config = Config::default();
+        config.providers.clear();
+        for name in ["openai", "anthropic"] {
+            config.providers.insert(
+                name.to_string(),
+                fake_provider_config(vec!["shared"], "white"),
+            );
+        }
+        let manager = ProviderManager::new(config, ModelTier::Fast).unwrap();
+        let requested = vec!["openai".to_string(), "anthropic".to_string()];
+        let providers = manager
+            .select_providers(ProviderRequest::Explicit(&requested))
+            .providers;
+        let names: Vec<&str> = providers.iter().map(|p| p.display_name.as_str()).collect();
+        assert_eq!(names, ["SHARED", "SHARED (2)"]);
+    }
+
+    fn named_provider(name: &str) -> Provider {
+        Provider {
+            name: name.to_lowercase(),
+            display_name: name.to_string(),
+            model: "test-model".to_string(),
+            color: Color::Cyan,
+        }
+    }
+
+    #[test]
+    fn duplicate_display_names_are_made_unique() {
+        let mut providers = vec![
+            named_provider("X"),
+            named_provider("X"),
+            named_provider("Y"),
+        ];
+        dedupe_display_names(&mut providers);
+        let names: Vec<&str> = providers.iter().map(|p| p.display_name.as_str()).collect();
+        assert_eq!(names, ["X", "X (2)", "Y"]);
+    }
+
+    #[test]
+    fn generated_names_skip_configured_ones() {
+        let mut providers = vec![
+            named_provider("X"),
+            named_provider("X"),
+            named_provider("X (2)"),
+            named_provider("X"),
+        ];
+        dedupe_display_names(&mut providers);
+        let names: Vec<&str> = providers.iter().map(|p| p.display_name.as_str()).collect();
+        assert_eq!(names, ["X", "X (3)", "X (2)", "X (4)"]);
     }
 
     // -- Model routing ------------------------------------------------------

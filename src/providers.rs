@@ -594,6 +594,19 @@ fn mantle_adapter(base_url: &str) -> Option<AdapterKind> {
     )
 }
 
+/// Whether genai sends this Gemini API model a thinking level (Gemini 3 and
+/// later, Gemma 4) rather than a token budget (Gemini 2.5, and names without
+/// a version). Mirrors genai's private `takes_thinking_level`.
+fn gemini_takes_thinking_level(model: &str) -> bool {
+    let generation = model.split_once("gemini-").and_then(|(_, rest)| {
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u32>()
+            .ok()
+    });
+    generation.is_some_and(|g| g >= 3) || model.contains("gemma-4")
+}
+
 fn ensure_trailing_slash(mut url: String) -> String {
     if !url.ends_with('/') {
         url.push('/');
@@ -1022,8 +1035,10 @@ impl ProviderManager {
 
     /// Whether an explicit `-r` effort is part of the request sent to this
     /// provider. The Bedrock Converse client has no reasoning setting, the
-    /// OpenAI-style APIs take named levels but no token budget, and "none"
-    /// is left out for xAI (see [`Self::xai_request_options`]).
+    /// OpenAI-style APIs take named levels but no token budget, "none" is
+    /// left out for xAI (see [`Self::xai_request_options`]), and genai's
+    /// Gemini adapter leaves out "none", and a budget for the models that take
+    /// a thinking level instead.
     fn sends_reasoning(&self, provider: &Provider, effort: &ReasoningEffort) -> bool {
         if self.bedrock_for(provider).is_some() {
             return false;
@@ -1035,6 +1050,11 @@ impl ProviderManager {
             AdapterKind::OpenAI | AdapterKind::OpenAIResp => {
                 !matches!(effort, ReasoningEffort::Budget(_))
             }
+            AdapterKind::Gemini => match effort {
+                ReasoningEffort::Zero => false,
+                ReasoningEffort::Budget(_) => !gemini_takes_thinking_level(&provider.model),
+                _ => true,
+            },
             _ => true,
         }
     }
@@ -1930,6 +1950,7 @@ mod tests {
                 ("xai", routed_provider("grok-4.7", None, None)),
                 ("openai", routed_provider("gpt-5-nano", None, None)),
                 ("anthropic", routed_provider("claude-haiku-4-5", None, None)),
+                ("google", routed_provider("gemini-3.5-flash", None, None)),
                 ("bedrock", bedrock),
             ]),
             ModelTier::Fast,
@@ -1947,7 +1968,16 @@ mod tests {
         assert_eq!(label("openai", ReasoningEffort::Zero), "asked");
         assert_eq!(label("openai", ReasoningEffort::Budget(4096)), "n/a");
         assert_eq!(label("anthropic", ReasoningEffort::Budget(4096)), "asked");
+        assert_eq!(label("google", ReasoningEffort::High), "asked");
+        assert_eq!(label("google", ReasoningEffort::Zero), "n/a");
+        assert_eq!(label("google", ReasoningEffort::Budget(4096)), "n/a");
         assert_eq!(label("bedrock", ReasoningEffort::High), "n/a");
+
+        // Gemini 2.5 takes the budget itself.
+        assert!(gemini_takes_thinking_level("gemini-3.1-pro-preview"));
+        assert!(gemini_takes_thinking_level("gemma-4-31b-it"));
+        assert!(!gemini_takes_thinking_level("gemini-2.5-flash"));
+        assert!(!gemini_takes_thinking_level("gemini-flash-latest"));
     }
 
     #[test]

@@ -169,34 +169,41 @@ impl SearchEngine {
     }
 
     /// Execute a search using the primary provider, falling back to the
-    /// others in order on any error. Returns `(provider_name_used, results)`.
+    /// others in order on any error or empty result set. Returns
+    /// `(provider_name_used, results)`; the results are empty only when some
+    /// backend answered but none found anything.
     ///
     /// Errors are flattened with `{:#}` so the whole context chain survives
     /// into the message: callers render it with `to_string()`, which would
     /// otherwise show only the outermost context ("Tavily API request
     /// failed") and drop the actual cause (timeout, DNS failure, ...).
     pub async fn search(&self, query: &str) -> Result<(&'static str, Vec<SearchResult>)> {
-        let primary_err = match self.primary.search(query).await {
-            Ok(results) => return Ok((self.primary.name(), results)),
-            Err(e) => e,
+        // First backend that answered with no results.
+        let mut found_nothing = None;
+        let mut failures = match self.primary.search(query).await {
+            Ok(results) if !results.is_empty() => return Ok((self.primary.name(), results)),
+            Ok(_) => {
+                found_nothing = Some(self.primary.name());
+                String::new()
+            }
+            Err(e) if self.fallbacks.is_empty() => {
+                anyhow::bail!("{} search failed: {:#}", self.primary.name(), e)
+            }
+            Err(e) => format!("primary ({}) failed: {:#}", self.primary.name(), e),
         };
-        if self.fallbacks.is_empty() {
-            anyhow::bail!("{} search failed: {:#}", self.primary.name(), primary_err);
-        }
-        let mut failures = format!(
-            "primary ({}) failed: {:#}",
-            self.primary.name(),
-            primary_err
-        );
         for fallback in &self.fallbacks {
             match fallback.search(query).await {
-                Ok(results) => return Ok((fallback.name(), results)),
+                Ok(results) if !results.is_empty() => return Ok((fallback.name(), results)),
+                Ok(_) => found_nothing = found_nothing.or(Some(fallback.name())),
                 Err(e) => failures.push_str(&format!(
                     "; fallback ({}) also failed: {:#}",
                     fallback.name(),
                     e
                 )),
             }
+        }
+        if let Some(name) = found_nothing {
+            return Ok((name, Vec::new()));
         }
         anyhow::bail!(failures)
     }
@@ -814,6 +821,38 @@ mod tests {
             msg.contains("fallback (second) also failed: Tavily API request failed: 401"),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn engine_falls_back_when_a_backend_finds_nothing() {
+        let (primary, primary_calls) = ok_provider("primary", &[]);
+        let (first, first_calls) = ok_provider("first", &[]);
+        let (second, _) = ok_provider("second", &["https://c.example"]);
+        let engine = SearchEngine::new(primary, vec![first, second]);
+
+        let (name, results) = engine.search("q").await.unwrap();
+
+        assert_eq!(name, "second");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://c.example");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn engine_reports_no_results_when_nothing_better_is_found() {
+        // A search that ran and found nothing is an answer, not a failure,
+        // even if every other backend errors.
+        let (primary, _) = ok_provider("primary", &[]);
+        let (fallback, fallback_calls) =
+            failing_provider("fallback", "Tavily API request failed", "401");
+        let engine = SearchEngine::new(primary, vec![fallback]);
+
+        let (name, results) = engine.search("q").await.unwrap();
+
+        assert_eq!(name, "primary");
+        assert!(results.is_empty());
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

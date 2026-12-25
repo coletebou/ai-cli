@@ -510,7 +510,7 @@ src/
 
 **Streaming:** per-provider `tokio::spawn` tasks emit `StreamEvent`s through an `mpsc` channel that the display layer consumes. A single provider renders progressively as its markdown arrives; with several, each prints as soon as it finishes.
 
-**Tool use:** when `--search` is set, the model gets a `search_web` tool (not `web_search`, which genai turns into the provider's own built-in search). The query loop runs up to `max_iterations` turns, executing tool calls and feeding results back until the model returns a final answer.
+**Tool use:** when `--search` is set, the model gets a `search_web` tool (not `web_search`, which genai turns into the provider's own built-in search). The query loop runs up to `max_iterations` turns, executing tool calls and feeding results back until the model returns a final answer. If it is still searching by the last allowed turn, it is told to answer from what it already has.
 
 ## Development
 

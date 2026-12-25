@@ -970,8 +970,8 @@ show_cost = true
 # output_per_mtok = 0.0
 
 # ── Web search (--search / -w) ──────────────────────────────────────
-# Primary search backend. If it fails, the others are tried in the
-# order gemini, exa, tavily (skipping any without a key).
+# Primary search backend. If it fails or finds nothing, the others are
+# tried in the order gemini, exa, tavily (skipping any without a key).
 
 [search]
 # "gemini" (Google Search grounding), "exa" or "tavily"

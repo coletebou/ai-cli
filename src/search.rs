@@ -157,7 +157,7 @@ pub fn fallback_order(primary: &str) -> Vec<&'static str> {
 }
 
 /// A search engine that tries a primary provider, then each fallback in
-/// turn until one succeeds.
+/// turn until one returns results.
 pub struct SearchEngine {
     primary: SearchProvider,
     fallbacks: Vec<SearchProvider>,

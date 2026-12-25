@@ -148,7 +148,7 @@ Subscription mode uses the ChatGPT endpoint regardless of `base_url` and never u
 
 ### Search providers
 
-Set the primary search backend in config. If it fails, the others are tried in the order Gemini, Exa, Tavily, skipping any whose key isn't set.
+Set the primary search backend in config. If it fails or finds nothing, the others are tried in the order Gemini, Exa, Tavily, skipping any whose key isn't set.
 
 ```toml
 [search]

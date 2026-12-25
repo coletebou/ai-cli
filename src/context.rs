@@ -287,7 +287,12 @@ fn expand_refs(
             continue;
         }
         if at_boundary && c == '@' {
-            if let Some(token) = parse_ref(&rest[1..]) {
+            // In `"@"` the second quote usually closes the first rather than
+            // opening `@"path"`, so only an existing file makes it a reference.
+            let token = parse_ref(&rest[1..]).filter(|t| {
+                !(t.quoted && prev == Some('"')) || resolve_path(t.path, home).is_file()
+            });
+            if let Some(token) = token {
                 let raw = &rest[..1 + token.len];
                 match inline_ref(&token, home, report)? {
                     Some(block) => {
@@ -772,6 +777,43 @@ mod tests {
         let (out, lines) = expand("say @\"hello there", None);
         assert_eq!(out.unwrap(), "say @\"hello there");
         assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn quoted_at_sign_does_not_swallow_a_later_reference() {
+        // The `"` after `@` closes `"@"`; it doesn't open a quoted path that
+        // runs up to the next `"` in the sentence.
+        let dir = TempDir::new();
+        let path = dir.file("notes.md", "inlined body");
+        let q = format!("replace \"@\" in @{} with \"at\"", path.display());
+        let (out, lines) = expand(&q, None);
+        let out = out.unwrap();
+        assert!(out.starts_with("replace \"@\" in "), "{out}");
+        assert!(out.contains("inlined body"), "not expanded: {out}");
+        assert!(out.ends_with(" with \"at\""), "{out}");
+        assert_eq!(
+            lines,
+            vec![format!("[context] inlined {} (12 B)", path.display())]
+        );
+    }
+
+    #[test]
+    fn quoted_at_sign_is_literal() {
+        // Read as `@"/"`, the second one named the root directory and failed
+        // the whole question.
+        for q in ["is \"@\" or \"#\" better", "use \"@\"/\"#\" as prefixes"] {
+            let (out, lines) = expand(q, None);
+            assert_eq!(out.unwrap(), q);
+            assert!(lines.is_empty(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_path_inside_quotes_still_expands() {
+        let dir = TempDir::new();
+        let path = dir.file("my notes.md", "spaced out");
+        let out = expand_ok(&format!("read \"@\"{}\"\"", path.display()));
+        assert!(out.contains("spaced out"), "not expanded: {out}");
     }
 
     #[test]

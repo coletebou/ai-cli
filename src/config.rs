@@ -662,6 +662,90 @@ fn deep_merge(base: &mut toml::Table, overlay: &toml::Table) {
     }
 }
 
+/// `toml::from_str` for config file text, with errors that can't leak a
+/// secret. toml's own errors quote the offending line, and the classic typo
+/// is an `api_key` with a missing quote. No check can tell every secret from
+/// a harmless value, so a line is only ever located, never shown, and toml's
+/// error is dropped rather than kept as a source that `{:#}` would print.
+fn parse_toml<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
+    toml::from_str(content).map_err(|err| {
+        let reason = message_without_value(err.message());
+        match err.span() {
+            Some(span) => anyhow!(
+                "TOML parse error at {}: {reason}",
+                describe_position(content, span.start)
+            ),
+            None => anyhow!("TOML parse error: {reason}"),
+        }
+    })
+}
+
+/// "line 2, column 11 (`api_key`)" for byte `offset`. The setting is only
+/// named when it reads like one: lower-case letters and `_` before a `=`.
+fn describe_position(content: &str, offset: usize) -> String {
+    let before = content.get(..offset).unwrap_or(content);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().count() + 1;
+    let setting = content[line_start..]
+        .lines()
+        .next()
+        .and_then(|text| text.split_once('='))
+        .map(|(key, _)| key.trim())
+        .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+    match setting {
+        Some(key) => format!("line {line}, column {column} (`{key}`)"),
+        None => format!("line {line}, column {column}"),
+    }
+}
+
+/// Drop anything taken from the file out of a toml error message. The value
+/// serde quotes goes: "invalid type: integer `1234`, expected a string"
+/// becomes "invalid type, expected a string". Parser messages are kept line by
+/// line, and only the wordings known not to repeat the file's text.
+fn message_without_value(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if message.starts_with(kind) {
+            // The last match, as the value itself could contain the separator.
+            return match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}, expected {expected}"),
+                None => kind.to_string(),
+            };
+        }
+    }
+
+    // Fixed wordings: what was being parsed, what would have been accepted.
+    const SAFE_PREFIXES: [&str; 7] = [
+        "invalid ",
+        "expected ",
+        "wanted ",
+        "missing field ",
+        "number too ",
+        "value is out of range",
+        "recursion limit exceeded",
+    ];
+    let mut reasons = Vec::new();
+    for line in message.lines() {
+        // These two name keys, which can be a pasted secret or a URL too.
+        // Stop there: a quoted key can hold a newline.
+        if line.starts_with("duplicate key") {
+            reasons.push("duplicate key");
+            break;
+        }
+        if line.starts_with("dotted key") {
+            reasons.push("dotted key extends a value that is not a table");
+            break;
+        }
+        if SAFE_PREFIXES.iter().any(|prefix| line.starts_with(prefix)) {
+            reasons.push(line);
+        }
+    }
+    if reasons.is_empty() {
+        return "invalid TOML".to_string();
+    }
+    reasons.join("\n")
+}
+
 /// `OpenOptions` for creating a config file. The file can hold a plaintext
 /// `api_key`, so on Unix it's created readable by its owner only (0600).
 fn private_file_options() -> fs::OpenOptions {
@@ -772,8 +856,8 @@ impl Config {
         // Deserialize straight from the text first: toml's errors then name
         // the offending key and line, which deserializing the merged
         // `toml::Value` in `fill_builtin_provider_fields` would not.
-        let mut config: Config = toml::from_str(content)?;
-        let raw: toml::Table = toml::from_str(content)?;
+        let mut config: Config = parse_toml(content)?;
+        let raw: toml::Table = parse_toml(content)?;
         config.fill_builtin_provider_fields(&raw)?;
 
         // Migrate legacy [mode] section to [cli] / [tui_mode] — but only
@@ -1581,6 +1665,54 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains(&path.display().to_string()), "{msg}");
         assert!(msg.contains("default_mode"), "{msg}");
+    }
+
+    #[test]
+    fn parse_error_never_quotes_a_secret() {
+        let dir = TempDir::new("parse-error-secret");
+        let path = dir.0.join("config.toml");
+        for bad_line in [
+            // Missing quotes, a missing closing quote, and the wrong type.
+            "api_key = hunter2",
+            "api_key = \"hunter2",
+            "api_key = 8675309",
+            // Pasted without a key, and credentials in a URL.
+            "sk-hunter2",
+            "base_url = \"https://me:hunter2@proxy.example",
+            // Nothing about these lines says they hold a secret.
+            "credential = hunter2",
+            "[hunter2",
+            "color = \"red\" hunter2",
+            "enabled = \"hunter2\"",
+            "enabled = \"a, expected hunter2\"",
+            "auth_mode = \"hunter2\"",
+            // toml names the key in these errors.
+            "limits = { hunter2 = 1, hunter2 = 2 }",
+            "limits = { hunter2 = 1, hunter2.max = 2 }",
+        ] {
+            fs::write(&path, format!("[providers.openai]\n{bad_line}\n")).unwrap();
+
+            let err = Config::load_from(&path).unwrap_err();
+            for msg in [format!("{err:#}"), format!("{err:?}")] {
+                assert!(!msg.contains("hunter2"), "{msg}");
+                assert!(!msg.contains("8675309"), "{msg}");
+                // Still says where to look.
+                assert!(msg.contains(&path.display().to_string()), "{msg}");
+                assert!(msg.contains("line 2"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn unrecognized_parse_message_is_not_repeated() {
+        assert_eq!(
+            message_without_value("cannot use `hunter2` here"),
+            "invalid TOML"
+        );
+        assert_eq!(
+            message_without_value("invalid table header\nduplicate key `a\ninvalid hunter2`"),
+            "invalid table header\nduplicate key"
+        );
     }
 
     #[test]

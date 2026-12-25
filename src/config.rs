@@ -664,67 +664,54 @@ fn deep_merge(base: &mut toml::Table, overlay: &toml::Table) {
 
 /// `toml::from_str` for config file text, with errors that can't leak a
 /// secret. toml's own errors quote the offending line, and the classic typo
-/// is an `api_key` with a missing quote. Such a line is located but not shown.
+/// is an `api_key` with a missing quote. No check can tell every secret from
+/// a harmless value, so a line is only ever located, never shown, and toml's
+/// error is dropped rather than kept as a source that `{:#}` would print.
 fn parse_toml<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
     toml::from_str(content).map_err(|err| {
-        let hidden = err
-            .span()
-            .and_then(|span| unquotable_position(content, span.start));
-        match hidden {
-            Some((line, column)) => anyhow!(
-                "TOML parse error at line {line}, column {column} \
-                 (line not shown, it may hold a secret)\n{}",
-                message_without_value(err.message())
+        let reason = message_without_value(err.message());
+        match err.span() {
+            Some(span) => anyhow!(
+                "TOML parse error at {}: {reason}",
+                describe_position(content, span.start)
             ),
-            None => anyhow::Error::new(err),
+            None => anyhow!("TOML parse error: {reason}"),
         }
     })
 }
 
-/// The 1-based line and column of byte `offset`, if that line may hold a
-/// secret and so must not be quoted; `None` if it's safe to show.
-fn unquotable_position(content: &str, offset: usize) -> Option<(usize, usize)> {
+/// "line 2, column 11 (`api_key`)" for byte `offset`. The setting is only
+/// named when it reads like one: lower-case letters and `_` before a `=`.
+fn describe_position(content: &str, offset: usize) -> String {
     let before = content.get(..offset).unwrap_or(content);
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let line = content[line_start..].lines().next().unwrap_or_default();
-    if is_safe_to_quote(line) {
-        return None;
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().count() + 1;
+    let setting = content[line_start..]
+        .lines()
+        .next()
+        .and_then(|text| text.split_once('='))
+        .map(|(key, _)| key.trim())
+        .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+    match setting {
+        Some(key) => format!("line {line}, column {column} (`{key}`)"),
+        None => format!("line {line}, column {column}"),
     }
-    Some((
-        before.matches('\n').count() + 1,
-        before[line_start..].chars().count() + 1,
-    ))
 }
 
-/// Whether a config line can appear in an error message: a table header, or
-/// a plain `key = value` with no sign of a credential. Anything else, such as
-/// a key pasted on a line of its own, counts as unsafe.
-fn is_safe_to_quote(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    // A URL can carry credentials in its userinfo or query.
-    if ["key", "token", "secret", "password", "://"]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
-        return false;
-    }
-    let line = line.trim();
-    line.starts_with('[')
-        || line.split_once('=').is_some_and(|(key, _)| {
-            let key = key.trim();
-            !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        })
-}
-
-/// Drop the value serde quotes in a type error: "invalid type: integer
-/// `1234`, expected a string" becomes "invalid type, expected a string".
+/// Drop the value serde quotes in its errors: "invalid type: integer `1234`,
+/// expected a string" becomes "invalid type, expected a string".
 fn message_without_value(message: &str) -> String {
-    match message.split_once(", expected ") {
-        Some((found, expected)) if found.starts_with("invalid type: ") => {
-            format!("invalid type, expected {expected}")
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if message.starts_with(kind) {
+            // The last match, as the value itself could contain the separator.
+            return match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}, expected {expected}"),
+                None => kind.to_string(),
+            };
         }
-        _ => message.to_string(),
     }
+    message.to_string()
 }
 
 /// `OpenOptions` for creating a config file. The file can hold a plaintext
@@ -1660,6 +1647,13 @@ mod tests {
             // Pasted without a key, and credentials in a URL.
             "sk-hunter2",
             "base_url = \"https://me:hunter2@proxy.example",
+            // Nothing about these lines says they hold a secret.
+            "credential = hunter2",
+            "[hunter2",
+            "color = \"red\" hunter2",
+            "enabled = \"hunter2\"",
+            "enabled = \"a, expected hunter2\"",
+            "auth_mode = \"hunter2\"",
         ] {
             fs::write(&path, format!("[providers.openai]\n{bad_line}\n")).unwrap();
 

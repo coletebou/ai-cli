@@ -100,8 +100,18 @@ impl QueryContext {
 /// to the OpenTelemetry GenAI `gen_ai.system` semantic value. Falls back to
 /// `"unknown"` for anything we haven't mapped; this is a valid semconv value
 /// that Langfuse accepts, so new providers still produce usable telemetry.
+///
+/// The ` (n)` suffix that `select_providers` adds to a duplicate name is
+/// ignored, so "GPT (2)" maps like "GPT".
 fn gen_ai_system_for(display_name: &str) -> &'static str {
-    match display_name.to_ascii_uppercase().as_str() {
+    let base = match display_name
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))
+    {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => display_name,
+    };
+    match base.to_ascii_uppercase().as_str() {
         "CLAUDE" => "anthropic",
         "CHATGPT" | "GPT" => "openai",
         "GROK" => "xai",
@@ -1317,6 +1327,9 @@ mod tests {
         assert_eq!(gen_ai_system_for("GROK"), "xai");
         assert_eq!(gen_ai_system_for("GEMINI"), "google_vertex_ai");
         assert_eq!(gen_ai_system_for("OLLAMA"), "ollama");
+        // A duplicate name's generated suffix doesn't change the system.
+        assert_eq!(gen_ai_system_for("GPT (2)"), "openai");
+        assert_eq!(gen_ai_system_for("GPT (AZURE)"), "unknown");
     }
 
     #[tokio::test]
